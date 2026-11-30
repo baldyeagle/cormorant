@@ -314,6 +314,7 @@ public final class BrowserStore {
         stateDidChange()
         // Deleted profiles whose data couldn't go last time (a web view still held it).
         eraseDeletedProfiles()
+        fetchMissingFavicons()
         // What the other devices did while we were away.
         syncThenArchive()
     }
@@ -1276,6 +1277,16 @@ public final class BrowserStore {
         }
         browsingHistoryChain = Task { _ = await task.value }
         return await task.value
+    }
+
+    /// Icons for the tabs, pins and archived tabs whose site has none here (ones another device sent,
+    /// or whose icon this device lost), fetched without loading their pages: pins first, then tabs,
+    /// then the archive, most recent first. Not Incognito's.
+    func fetchMissingFavicons() {
+        let tabs = state.persisted.tabs
+        let pins = tabs.filter(\.isPinned).flatMap { [$0.pinnedURL, $0.url].compactMap(\.self) }
+        let others = tabs.filter { !$0.isPinned }.sorted { $0.lastViewedAt > $1.lastViewedAt }.compactMap(\.url)
+        favicons.fetchMissing(for: pins + others + state.archived.sorted { $0.archivedAt > $1.archivedAt }.map(\.url))
     }
 
     /// The icon cache is named by host: keep only sites that open tabs, the archive or history still

@@ -3,6 +3,7 @@ import CormorantSync
 import CormorantTestSupport
 import Foundation
 import Testing
+import UIKit
 import WebKit
 @testable import Cormorant
 @testable import CormorantBrowser
@@ -57,6 +58,33 @@ extension AppTests {
             #expect(phone.store.activeSession == nil)
             #expect(phone.store.state.archived.map(\.id) == [tab.id])
             #expect(phone.store.sync?.state == .idle)
+        }
+
+        /// Its icon comes from the site's front page, with the tab left unloaded until it's shown.
+        @Test func aTabFromTheOtherDeviceGetsItsIconWithoutLoading() async throws {
+            let icon = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 32)).pngData { context in
+                UIColor.systemTeal.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+            }
+            let server = try FixtureServer(html: Self.page + #"<link rel="icon" href="/icon.png">"#,
+                                           files: ["/icon.png": .init(contentType: "image/png", body: icon)])
+            let phone = try await device()
+            defer { phone.close() }
+            let mac = try await device()
+            defer { mac.close() }
+            // Only the Mac fetches FixtureServer's 127.0.0.1 in the background: the phone gets its icon
+            // from the page load, as before.
+            mac.store.favicons.backgroundFetchesLocalHosts = true
+
+            let page = server.url.appending(path: "a")
+            try await phone.open(page)
+            await phone.syncNow()
+            await mac.syncNow()
+            try await mac.until("the icon (\(server.requestLog))") { mac.store.favicons.icon(for: page) != nil }
+            // Only the phone loaded the page; the Mac read the front page.
+            #expect(server.requestCount(for: "/a") == 1)
+            #expect(server.requestCount(for: "/") == 1)
+            withExtendedLifetime(server) {}
         }
 
         @Test func aTabThatWentElsewhereOnTheOtherDeviceLoadsThatPageWhenShown() async throws {

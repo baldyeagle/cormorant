@@ -95,7 +95,7 @@ final class WindowCommands {
     var showsSidebar = UserDefaults.standard.object(forKey: "showsSidebar") as? Bool ?? true {
         didSet { UserDefaults.standard.set(showsSidebar, forKey: "showsSidebar") }
     }
-    var sidebarWidth = UserDefaults.standard.object(forKey: "sidebarWidth") as? Double ?? 264 {
+    var sidebarWidth = (UserDefaults.standard.object(forKey: "sidebarWidth") as? Double ?? 264).rounded() {
         didSet { UserDefaults.standard.set(sidebarWidth, forKey: "sidebarWidth") }
     }
     /// New Space or Edit Space, up over the sidebar's bottom row.

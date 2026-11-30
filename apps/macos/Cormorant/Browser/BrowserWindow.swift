@@ -421,7 +421,8 @@ private struct SidebarResizer: View {
                 .onChanged { drag in
                     let start = startWidth ?? commands.sidebarWidth
                     startWidth = start
-                    commands.sidebarWidth = min(max(start + drag.translation.width, 200), 480)
+                    // Whole points: the pointer moves in fractions of one.
+                    commands.sidebarWidth = min(max((start + drag.translation.width).rounded(), 200), 480)
                 }
                 .onEnded { _ in startWidth = nil })
             .offset(x: 3)
@@ -698,8 +699,12 @@ private struct PageArea: NSViewRepresentable {
             placePage()
         }
 
+        /// On whole pixels: a page a fraction of a pixel off (a sidebar dragged to 294.4 points, or
+        /// partway through its slide) has every letter smeared across two, plain to see at 1x.
         private var restingPageFrame: NSRect {
-            NSRect(x: shownLeading, y: 8, width: max(bounds.width - shownLeading - 8, 0), height: max(bounds.height - 16, 0))
+            let frame = NSRect(x: shownLeading, y: 8, width: max(bounds.width - shownLeading - 8, 0),
+                               height: max(bounds.height - 16, 0))
+            return backingAlignedRect(frame, options: .alignAllEdgesNearest)
         }
 
         private func placePage() {

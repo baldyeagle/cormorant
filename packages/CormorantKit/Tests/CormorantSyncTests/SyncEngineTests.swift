@@ -45,17 +45,20 @@ private final class Device {
     }
 
     func makeEngine(cloud: FakeSyncCloud) -> SyncEngine {
+        // Weakly: a round still going when a test ends outlives the device it reads.
         SyncEngine(cloud: cloud, keyStore: keys, fileURL: fileURL, debounce: .seconds(3600),
-                   stateSaved: { [unowned self] in
-                       if holdsSaves { await withCheckedContinuation { heldSaves.append($0) } }
+                   stateSaved: { [weak self] in
+                       guard let self, holdsSaves else { return }
+                       await withCheckedContinuation { heldSaves.append($0) }
                    },
-                   local: { [unowned self] in
+                   local: { [weak self] in
+                       guard let self else { return nil }
                        reads += 1
                        if let edit = changesAtEveryRead { change(edit) }
                        if let edit = editsAtRead.removeValue(forKey: reads) { change(edit) }
                        return canSync ? state.shared : nil
                    },
-                   apply: { [unowned self] in state.setShared($0) })
+                   apply: { [weak self] in self?.state.setShared($0) })
     }
 
     /// A relaunch: a new engine reading the session the last one saved.

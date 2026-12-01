@@ -330,7 +330,8 @@ public final class FaviconStore {
     private func applySaved(_ saved: Saved) {
         guard !appliedSaved else { return }
         appliedSaved = true
-        if userAgent == nil { userAgent = saved.userAgent }
+        // Not one saved before pages ended theirs as Safari does (`SafariUserAgent`).
+        if userAgent == nil, saved.userAgent?.contains(" Safari/") == true { userAgent = saved.userAgent }
         backgroundRetry.merge(saved.failures) { current, _ in current }
     }
 
@@ -339,7 +340,10 @@ public final class FaviconStore {
     private func backgroundUserAgent() async -> String? {
         if let userAgent { return userAgent }
         let lookup = userAgentLookup ?? Task {
-            try? await WKWebView(frame: .zero).evaluateJavaScript("navigator.userAgent") as? String
+            let configuration = WKWebViewConfiguration()
+            configuration.applicationNameForUserAgent = TabSession.applicationNameForUserAgent
+            return try? await WKWebView(frame: .zero, configuration: configuration)
+                .evaluateJavaScript("navigator.userAgent") as? String
         }
         userAgentLookup = lookup
         let agent = await lookup.value

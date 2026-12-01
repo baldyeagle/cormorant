@@ -131,7 +131,9 @@ public final class TabSession {
     /// Takes the wash down if the page hasn't drawn in time (`awaitFirstPaint()`, `navigationDidCommit(_:)`).
     @ObservationIgnored private var firstPaintDeadline: Task<Void, Never>?
     /// Asked of WebKit for every navigation in this tab. Per tab, not persisted.
-    @ObservationIgnored private(set) var requestedContentMode: WKWebpagePreferences.ContentMode = .recommended
+    @ObservationIgnored private(set) var requestedContentMode: WKWebpagePreferences.ContentMode = .recommended {
+        didSet { webView.customUserAgent = Self.customUserAgent(for: requestedContentMode) }
+    }
 
     /// Safari's page zoom steps.
     static let zoomSteps: [CGFloat] = [0.5, 0.75, 0.85, 1, 1.15, 1.25, 1.5, 1.75, 2, 2.5, 3]
@@ -160,6 +162,29 @@ public final class TabSession {
     /// Never acted on from inside a page: our own scheme (pages must not drive the app) and local files.
     public static let refusedSchemes: Set<String> = ["cormorant", "file"]
 
+    /// Pages see Safari's user agent (`SafariUserAgent`), not an embedded web view's: sites like
+    /// Google Meet turn the bare one away.
+    public static let applicationNameForUserAgent: String = {
+        #if os(iOS)
+        SafariUserAgent.applicationName(system: ProcessInfo.processInfo.operatingSystemVersion, mobile: true)
+        #else
+        SafariUserAgent.applicationName(system: ProcessInfo.processInfo.operatingSystemVersion, mobile: false)
+        #endif
+    }()
+
+    /// The user agent a web view asking WebKit for `mode` sets (`WKWebView.customUserAgent`), nil for
+    /// WebKit's own. WebKit ends a desktop layout's with `applicationNameForUserAgent` too, which on an
+    /// iPhone is mobile Safari's ending, so asking for the desktop site sends a Mac's Safari's whole.
+    /// Not yet right on an iPad, where WebKit gives `.recommended` the desktop layout and so a Mac's
+    /// start with mobile Safari's ending.
+    public static func customUserAgent(for mode: WKWebpagePreferences.ContentMode) -> String? {
+        #if os(iOS)
+        mode == .desktop ? SafariUserAgent.desktop(system: ProcessInfo.processInfo.operatingSystemVersion) : nil
+        #else
+        nil
+        #endif
+    }
+
     /// A tab's web view configuration, on `profileID`'s website data. Link previews are built from it
     /// too (on their opener's profile), so a preview's web view can become a tab
     /// (`init(tabID:blocking:adopting:)`) with nothing configured differently.
@@ -170,6 +195,7 @@ public final class TabSession {
         -> (WKWebViewConfiguration, WKUserContentController) {
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = dataStore(for: profileID)
+        configuration.applicationNameForUserAgent = applicationNameForUserAgent
         platform.configure(configuration)
         let contentController = WKUserContentController()
         configuration.userContentController = contentController
@@ -226,6 +252,8 @@ public final class TabSession {
         appliedHost = handoff.appliedHost
         appliedListsVersion = handoff.appliedListsVersion
         requestedContentMode = handoff.requestedContentMode
+        // Its didSet doesn't run in an initializer of this class.
+        webView.customUserAgent = Self.customUserAgent(for: requestedContentMode)
         effectiveContentMode = handoff.effectiveContentMode
         pageZoom = webView.pageZoom
         lastRequestedURL = handoff.requestedURL

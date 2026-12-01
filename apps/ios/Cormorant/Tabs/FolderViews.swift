@@ -275,7 +275,7 @@ struct FolderCard: View {
             HStack(spacing: -4) {
                 ForEach(tabs.prefix(4)) { tab in
                     FaviconView(favicons: favicons, url: tab.url, host: tab.url?.displayHost ?? "", side: 18,
-                                backsDarkIcons: true)
+                                whitensDarkGlyphs: true)
                         .padding(1.5)
                         .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: 6, style: .continuous))
                 }
@@ -414,7 +414,7 @@ struct FolderPanel: View {
             onOpen(tab, frames[tab.id] ?? .zero)
         } label: {
             HStack(spacing: 12) {
-                FaviconView(favicons: store.favicons, url: url, host: url?.displayHost ?? "", side: 28, backsDarkIcons: true)
+                FaviconView(favicons: store.favicons, url: url, host: url?.displayHost ?? "", side: 28, whitensDarkGlyphs: true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tab.pinName)
                         .font(.subheadline.weight(.medium))

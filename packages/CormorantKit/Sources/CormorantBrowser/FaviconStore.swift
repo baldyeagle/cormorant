@@ -139,6 +139,17 @@ public final class FaviconStore {
         return sized
     }
 
+    /// What `icon(for:)` says about drawing it and the tile around it (`IconLook`), worked out once
+    /// per icon.
+    public func look(for url: URL?) -> IconLook? {
+        guard let image = icon(for: url), let key = url.flatMap(FaviconSelector.hostKey(for:)) else { return nil }
+        let slot = slot(for: key)
+        if let look = slot.look { return look }
+        let look = IconLook(image: image)
+        slot.look = look
+        return look
+    }
+
     nonisolated static func shrunk(_ image: CGImage, to pixels: Int) -> CGImage? {
         let longer = max(image.width, image.height)
         guard pixels > 0, longer > pixels,
@@ -822,9 +833,13 @@ public final class FaviconStore {
     @Observable
     fileprivate final class Slot {
         var image: CGImage? {
-            didSet { sized = [:] }
+            didSet {
+                sized = [:]
+                look = nil
+            }
         }
         @ObservationIgnored var sized: [Int: CGImage] = [:]
+        @ObservationIgnored var look: IconLook?
     }
 
     private struct Request: Sendable {

@@ -43,11 +43,22 @@ private struct Tile: View {
     var body: some View {
         let store = context.store
         let isShown = tab.id == context.shownTabID
-        Favicon(url: tab.pinnedURL ?? tab.url, store: store, size: 20)
+        let url = tab.pinnedURL ?? tab.url
+        // Only the tile on screen takes its icon's colours, as Arc's does.
+        let look = isShown ? store.favicons.look(for: url) : nil
+        Favicon(url: url, store: store, size: 20)
             .frame(maxWidth: .infinity)
             .frame(height: 40)
-            .background(background(isShown: isShown), in: .rect(cornerRadius: 10))
+            .background {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10).fill(background(isShown: isShown))
+                    if let colors = look?.colors {
+                        IconTint(colors: colors).clipShape(.rect(cornerRadius: 10))
+                    }
+                }
+            }
             .shadow(color: isShown && colorScheme == .light ? .black.opacity(0.12) : .clear, radius: 1.5, y: 1)
+            .overlay { border(look) }
             .overlay(alignment: .topTrailing) {
                 if tab.isAwayFromPin {
                     Text("/")
@@ -70,6 +81,17 @@ private struct Tile: View {
                     .frame(width: 220)
             }
             .contextMenu { TabMenu(tab: tab, context: context) }
+    }
+
+    /// The icon's colours round the edge; white round an icon drawn white (a dark mark in dark mode).
+    @ViewBuilder
+    private func border(_ look: IconLook?) -> some View {
+        let edge = RoundedRectangle(cornerRadius: 10).strokeBorder(lineWidth: 1.5)
+        if let colors = look?.borderColors(dark: colorScheme == .dark) {
+            IconColorsFill(colors: colors).mask(edge).opacity(0.9)
+        } else if look?.isDarkGlyph == true, colorScheme == .dark {
+            edge.foregroundStyle(.white.opacity(0.85))
+        }
     }
 
     private func background(isShown: Bool) -> Color {

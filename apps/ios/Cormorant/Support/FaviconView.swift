@@ -8,9 +8,9 @@ struct FaviconView: View {
     let url: URL?
     let host: String
     var side: CGFloat = 18
-    /// In dark mode, a light tile behind the icon, so dark icons with no background of their own
-    /// (GitHub's, Apple's) don't vanish into a dark surface.
-    var backsDarkIcons = false
+    /// In dark mode, a dark mark with nothing behind it (GitHub's, Apple's) drawn white, so it doesn't
+    /// vanish into a dark surface. Off where the icon may sit on something light.
+    var whitensDarkGlyphs = false
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
@@ -18,10 +18,12 @@ struct FaviconView: View {
     var body: some View {
         Group {
             if let image = favicons.icon(for: url, pixels: Int((side * displayScale).rounded())) {
+                let whitened = whitensDarkGlyphs && colorScheme == .dark && favicons.look(for: url)?.isDarkGlyph == true
                 Image(decorative: image, scale: displayScale)
+                    .renderingMode(whitened ? .template : .original)
                     .resizable()
                     .scaledToFit()
-                    .background(backsDarkIcons && colorScheme == .dark ? Color.white.opacity(0.92) : .clear)
+                    .foregroundStyle(.white)
             } else {
                 HostTint.color(for: host)
                     .overlay {

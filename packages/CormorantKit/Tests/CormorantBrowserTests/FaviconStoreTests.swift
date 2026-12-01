@@ -134,6 +134,23 @@ struct FaviconStoreTests {
 
     // MARK: Helpers
 
+    /// An icon's look is worked out from the icon the store has, and is there once the icon is.
+    @Test func anIconsLookComesWithIt() async throws {
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Self.png().write(to: folder.appending(path: "example.com.png"))
+        let store = FaviconStore(directory: folder)
+        let page = try #require(URL(string: "https://example.com/a"))
+        #expect(store.look(for: page) == nil)
+        try await Self.until("the icon") { store.icon(for: page) != nil }
+        let icon = try #require(store.icon(for: page))
+        let look = try #require(store.look(for: page))
+        #expect(look == IconLook(image: icon))
+        // `png()` is a purple square.
+        #expect(look.colors != nil)
+        #expect(store.look(for: URL(string: "https://elsewhere.org")) == nil)
+    }
+
     static func png(red: CGFloat = 0.5) -> Data {
         let context = CGContext(data: nil, width: 32, height: 32, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: CGColorSpace(name: CGColorSpace.sRGB)!,

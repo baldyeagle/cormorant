@@ -391,7 +391,7 @@ struct SearchSheet: View {
             accessibilityLabel: editsTab ? "Edit address: \(tab.displayTitle)" : tab.displayTitle,
             accessibilityValue: editsTab ? host : "\(host), open tab"
         ) {
-            FaviconView(favicons: store.favicons, url: tab.url, host: host, side: iconSide, backsDarkIcons: true)
+            FaviconView(favicons: store.favicons, url: tab.url, host: host, side: iconSide, whitensDarkGlyphs: true)
         } trailing: {
             if editsTab {
                 Image(systemName: "pencil")
@@ -421,7 +421,7 @@ struct SearchSheet: View {
             title: Text(page.displayTitle), subtitle: page.url.displayString,
             accessibilityLabel: page.displayTitle, accessibilityValue: "\(host), history"
         ) {
-            FaviconView(favicons: store.favicons, url: page.url, host: host, side: iconSide, backsDarkIcons: true)
+            FaviconView(favicons: store.favicons, url: page.url, host: host, side: iconSide, whitensDarkGlyphs: true)
         } trailing: {
             EmptyView()
         } action: {
@@ -438,7 +438,7 @@ struct SearchSheet: View {
             accessibilityLabel: page.displayTitle,
             accessibilityValue: "\(host), closed \(page.archivedAt.formatted(.relative(presentation: .named)))"
         ) {
-            FaviconView(favicons: store.favicons, url: page.url, host: host, side: iconSide, backsDarkIcons: true)
+            FaviconView(favicons: store.favicons, url: page.url, host: host, side: iconSide, whitensDarkGlyphs: true)
         } trailing: {
             Text(Self.age(of: page.archivedAt))
                 .font(.footnote)

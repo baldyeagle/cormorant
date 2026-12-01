@@ -69,9 +69,15 @@ struct NewSpaceButton: View {
     let presentsEditor: Bool
 
     var body: some View {
-        IconButton("New Space", systemImage: "plus", help: "New Space ⌃⇧N") { commands.spaceEditor = .new }
-            .popover(item: commands.spaceEditor({ $0 == .new }, presents: presentsEditor), arrowEdge: .top) { target in
-                SpaceEditor(target: target, store: store, commands: commands)
-            }
+        Button { commands.spaceEditor = .new } label: {
+            FooterGlyph(systemImage: "plus")
+        }
+        .buttonStyle(.borderless)
+        .frame(width: 28, height: 28)
+        .help("New Space ⌃⇧N")
+        .accessibilityLabel("New Space")
+        .popover(item: commands.spaceEditor({ $0 == .new }, presents: presentsEditor), arrowEdge: .top) { target in
+            SpaceEditor(target: target, store: store, commands: commands)
+        }
     }
 }

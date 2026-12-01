@@ -316,6 +316,9 @@ extension BrowserState {
         tabs[index].spaceID = spaceID
         tabs[index].lastViewedAt = now
         tabs[index].folderID = nil
+        // Not a live folder's row's any more: its folder is in the Space it left.
+        tabs[index].liveFolderID = nil
+        tabs[index].liveFolderItemID = nil
         // A pinned tab goes last among the destination's pins (pin order is `tabs` order).
         if tabs[index].isPinned { tabs.append(tabs.remove(at: index)) }
         pruneFolders()

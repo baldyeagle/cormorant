@@ -114,7 +114,7 @@ private struct SpacePage: View {
         let context = SidebarContext(store: store, editor: editor, shownTabID: composing ? nil : front?.id)
         let tiles = store.state.tilePins(inSpace: spaceID)
         let pinned = store.state.pinnedList(inSpace: spaceID)
-        let listed = store.state.listedItems(inSpace: spaceID)
+        let listed = store.listedItems(inSpace: spaceID)
         // At the top of the pinned list, while the source's switch is on.
         let live = store.state.liveFolders(inSpace: spaceID).filter(liveFolders.isEnabled)
         let hasPinnedList = !pinned.isEmpty || !live.isEmpty

@@ -141,3 +141,54 @@ import Testing
         #expect(mixed.everywhereSettings == ["a": .bool(false)])
     }
 }
+
+@Suite struct LiveFolderTabTests {
+    private func setUp() -> (BrowserState, LiveFolder, Tab) {
+        var state = BrowserState()
+        let folder = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)
+        let tab = state.openTab(url: URL(string: "https://github.com/octo/app/pull/1")!)
+        return (state, folder, tab)
+    }
+
+    @Test func aRowsTabIsLeftOutOfTheListsOnlyWhereItsRowIsShown() {
+        var (state, folder, tab) = setUp()
+        let other = state.openTab(url: URL(string: "https://example.com")!)
+        state.adopt(tab.id, intoLiveFolder: folder.id, item: "PR_1")
+        #expect(state.liveFolderTab(folder.id, item: "PR_1")?.id == tab.id)
+        #expect(state.listedTabs(inSpace: Space.defaultID).map(\.id) == [other.id, tab.id], "its row not shown here")
+        #expect(state.listedTabs(inSpace: Space.defaultID, excluding: [tab.id]).map(\.id) == [other.id])
+        #expect(state.unpinnedTabs(inSpace: Space.defaultID, excluding: [tab.id]).map(\.id) == [other.id])
+    }
+
+    @Test func deletingOrMovingTheFolderOrMovingTheTabMakesItAnOrdinaryTab() {
+        var (state, folder, tab) = setUp()
+        state.adopt(tab.id, intoLiveFolder: folder.id, item: "PR_1")
+        state.removeLiveFolder(folder.id)
+        #expect(state.tab(tab.id)?.isInLiveFolder == false, "its folder deleted")
+
+        let again = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)
+        state.adopt(tab.id, intoLiveFolder: again.id, item: "PR_1")
+        let work = state.addSpace(name: "Work")
+        state.updateLiveFolder(again.id) { $0.spaceID = work.id }
+        #expect(state.tab(tab.id)?.isInLiveFolder == false, "its folder moved to another Space")
+
+        state.updateLiveFolder(again.id) { $0.spaceID = Space.defaultID }
+        state.adopt(tab.id, intoLiveFolder: again.id, item: "PR_1")
+        _ = state.moveTab(tab.id, toSpace: work.id)
+        #expect(state.tab(tab.id)?.isInLiveFolder == false, "the tab moved to another Space")
+    }
+
+    @Test func onlyAnOrdinaryTabInTheFoldersSpaceCanBeARowsAndOnlyOnePerRow() {
+        var (state, folder, tab) = setUp()
+        let work = state.addSpace(name: "Work")
+        let elsewhere = state.openTab(url: URL(string: "https://github.com/x")!, inSpace: work.id)
+        state.adopt(elsewhere.id, intoLiveFolder: folder.id, item: "PR_1")
+        #expect(state.tab(elsewhere.id)?.isInLiveFolder == false, "another Space")
+        state.adopt(tab.id, intoLiveFolder: folder.id, item: "PR_1")
+        let second = state.openTab(url: URL(string: "https://github.com/octo/app/pull/1")!)
+        state.adopt(second.id, intoLiveFolder: folder.id, item: "PR_1")
+        #expect(state.tab(second.id)?.isInLiveFolder == false, "the row has its tab")
+        state.pin(tabID: tab.id)
+        #expect(state.tab(tab.id)?.isInLiveFolder == false, "pinned: a pin of its own")
+    }
+}

@@ -151,6 +151,8 @@ public final class LiveFolders {
         loadCache()
         // Signed in here is a token being here; the cache only remembers the login it had.
         if (try? tokens.token()) == nil { login = nil } else if login == nil { login = "" }
+        store.tabsShownAsLiveFolderRows = { [weak self] in self?.tabsShownAsRows ?? [] }
+        watchForNewFolders()
     }
 
     public static var defaultCacheURL: URL? {
@@ -166,6 +168,20 @@ public final class LiveFolders {
     }
 
     public func status(_ folderID: UUID) -> LiveFolderStatus { statuses[folderID] ?? LiveFolderStatus() }
+
+    /// The tabs whose rows are drawn on this device now: every enabled folder's shown rows' tabs, signed
+    /// in. The tab lists leave these out; any other row's tab (its row hidden, gone, or not in this
+    /// device's list) is listed as an ordinary tab.
+    public var tabsShownAsRows: Set<UUID> {
+        guard isSignedIn else { return [] }
+        var shown = Set<UUID>()
+        for folder in store.state.liveFolders where isEnabled(folder) {
+            for pullRequest in rows(folder) {
+                if let tab = store.state.liveFolderTab(folder.id, item: pullRequest.id) { shown.insert(tab.id) }
+            }
+        }
+        return shown
+    }
 
     /// The pull requests the folder shows: the last good list, less the hidden ones.
     public func rows(_ folder: LiveFolder) -> [GitHubPullRequest] {
@@ -263,10 +279,17 @@ public final class LiveFolders {
         saveCache()
     }
 
-    /// Asks GitHub where the app is installed (Settings' accounts and organizations).
+    /// Asks GitHub where the app is installed (Settings' accounts and organizations), and who's signed
+    /// in when that isn't known yet (a sign-in iCloud Keychain brought, before any folder refreshed).
     public func refreshInstallations() async {
         guard let token = currentToken() else { return }
-        if let owners = try? await client.installations(token: token.accessToken) { installations = owners }
+        if login?.isEmpty != false, let name = try? await client.login(token: token.accessToken),
+           currentToken() == token {
+            login = name
+        }
+        if let owners = try? await client.installations(token: token.accessToken), currentToken() == token {
+            installations = owners
+        }
         saveCache()
     }
 
@@ -279,6 +302,7 @@ public final class LiveFolders {
         // iCloud Keychain may have brought (or taken) a sign-in since.
         let hasToken = currentToken() != nil
         if hasToken, login == nil { login = "" } else if !hasToken, login != nil { login = nil }
+        if hasToken, login == "" || installations.isEmpty { Task { await refreshInstallations() } }
         Task { await refreshAll(force: false) }
         restartTimer()
     }
@@ -398,6 +422,23 @@ public final class LiveFolders {
             Task { [weak self] in
                 for id in shown { await self?.refresh(id, force: true) }
                 self?.restartTimer()
+            }
+        }
+    }
+
+    /// A live folder that turns up (made here, or brought by sync from another device) is fetched for
+    /// at once, rather than at the next foreground or once its panel is opened.
+    private func watchForNewFolders() {
+        let known = Set(store.state.liveFolders.map(\.id))
+        withObservationTracking {
+            _ = store.state.liveFolders
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for folder in store.state.liveFolders where !known.contains(folder.id) {
+                    Task { await self.refresh(folder.id, force: false) }
+                }
+                watchForNewFolders()
             }
         }
     }

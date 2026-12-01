@@ -161,6 +161,9 @@ public final class BrowserStore {
     /// it stayed on: it goes to the new page once it's out of sight, unless it has gone somewhere
     /// itself by then.
     @ObservationIgnored var tabKeptOnItsPage: (tabID: UUID, url: URL?)?
+    /// The tabs a live folder's rows show on this device now, left out of the tab lists (set by
+    /// `LiveFolders`; reading it reads what it observes, so views update with it).
+    @ObservationIgnored public var tabsShownAsLiveFolderRows: () -> Set<UUID> = { [] }
     /// The app is off screen (not just behind Control Center or the app switcher, where its page
     /// still shows).
     @ObservationIgnored private(set) var isInBackground = false

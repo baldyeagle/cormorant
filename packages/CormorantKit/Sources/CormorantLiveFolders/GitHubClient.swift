@@ -76,6 +76,25 @@ public struct GitHubClient: Sendable {
         }
     }
 
+    /// The signed-in account's login, from GitHub's REST API (which a GitHub App's user token can read).
+    public func login(token: String) async throws -> String {
+        var request = URLRequest(url: Self.userURL)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.timeoutInterval = 30
+        let (data, response) = try await send(request, with: transport, unreachable: GitHubError.offline)
+        guard let http = response as? HTTPURLResponse else { throw GitHubError.responseChanged("Not an HTTP response") }
+        try Self.checkStatus(http, now: now())
+        struct User: Decodable { var login: String }
+        guard let user = try? JSONDecoder().decode(User.self, from: data), !user.login.isEmpty else {
+            throw GitHubError.responseChanged("Unreadable user")
+        }
+        return user.login
+    }
+
+    public static let userURL = URL(string: "https://api.github.com/user")!
+
     /// At most 100 installations: more than one person has accounts and organizations.
     public static let installationsURL = URL(string: "https://api.github.com/user/installations?per_page=100")!
 

@@ -16,6 +16,7 @@ public final class DemoGitHubTransport: HTTPTransport {
         let url = request.url!
         let body: String = switch url {
         case GitHubClient.endpoint: Self.graphQL(request)
+        case GitHubClient.userURL: #"{"login":"octocat"}"#
         case GitHubClient.installationsURL:
             #"{"installations":[{"account":{"login":"octocat","type":"User"}},{"account":{"login":"octo-org","type":"Organization"}}]}"#
         case GitHubDeviceFlow.codeURL:

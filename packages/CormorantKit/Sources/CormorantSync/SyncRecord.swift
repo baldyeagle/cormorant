@@ -90,6 +90,8 @@ extension SyncRecord {
             return make(uuid)
         }
         return switch id.kind {
+        // Not its live folder: a tab that names one that's gone (or not here yet) is an ordinary tab
+        // until it is, so it never waits on one that may never come.
         case .tab: [reference("spaceID", SyncRecordID.space), reference("folderID", SyncRecordID.folder)].compactMap { $0 }
         case .space: [reference("profileID", SyncRecordID.profile)].compactMap { $0 }
         case .folder, .liveFolder: [reference("spaceID", SyncRecordID.space)].compactMap { $0 }

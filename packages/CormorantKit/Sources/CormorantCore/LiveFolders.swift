@@ -150,11 +150,16 @@ extension BrowserState {
         if !spaces.contains(where: { $0.id == folder.spaceID }) || folder.spaceID == Space.incognitoID {
             folder.spaceID = liveFolders[index].spaceID
         }
+        let movedSpace = folder.spaceID != liveFolders[index].spaceID
         liveFolders[index] = folder
+        // Its rows' tabs stay where they are, as ordinary tabs: the folder has gone to another Space.
+        if movedSpace { releaseLiveFolderTabs(id, keeping: []) }
     }
 
+    /// Removes the live folder; its rows' tabs stay open as ordinary tabs.
     public mutating func removeLiveFolder(_ id: UUID) {
         liveFolders.removeAll { $0.id == id }
+        releaseLiveFolderTabs(id, keeping: [])
     }
 
     /// Hides a pull request from a live folder (again: a new hide replaces an old one).
@@ -178,6 +183,35 @@ extension BrowserState {
         if kept != folder.hidden { updateLiveFolder(id) { $0.hidden = kept } }
     }
 
+    // MARK: Rows' tabs
+
+    /// The tab a live folder's row opened, if it's still open.
+    public func liveFolderTab(_ folderID: UUID, item itemID: String) -> Tab? {
+        tabs.first { $0.liveFolderID == folderID && $0.liveFolderItemID == itemID }
+    }
+
+    /// Makes the tab the row's: shown as the row from now on, not among the other tabs. A tab another
+    /// row had, or one pinned, in a folder or Incognito, is left alone.
+    public mutating func adopt(_ tabID: UUID, intoLiveFolder folderID: UUID, item itemID: String) {
+        guard let folder = liveFolder(folderID), let index = tabs.firstIndex(where: { $0.id == tabID }),
+              !tabs[index].isPinned, !tabs[index].isIncognito, tabs[index].folderID == nil,
+              tabs[index].spaceID == folder.spaceID, !tabs[index].isInLiveFolder,
+              liveFolderTab(folderID, item: itemID) == nil else { return }
+        tabs[index].liveFolderID = folderID
+        tabs[index].liveFolderItemID = itemID
+    }
+
+    /// Lets go of the folder's rows' tabs, but for those of `keeping`'s items: each stays open as an
+    /// ordinary tab. Only for what holds on every device (the folder deleted or moved): a row that
+    /// isn't drawn on one device (signed out there, a refresh that missed it) just lists its tab there.
+    public mutating func releaseLiveFolderTabs(_ folderID: UUID, keeping items: Set<String>) {
+        for index in tabs.indices where tabs[index].liveFolderID == folderID {
+            if let item = tabs[index].liveFolderItemID, items.contains(item) { continue }
+            tabs[index].liveFolderID = nil
+            tabs[index].liveFolderItemID = nil
+        }
+    }
+
     /// Live folders stay in a Space that exists and isn't Incognito; one whose Space is gone moves to
     /// Home, as tabs do.
     mutating func normalizeLiveFolders() {
@@ -199,6 +233,23 @@ extension BrowserState {
             }
             liveFolders[keep].hidden = hidden
             liveFolders.removeAll { extra.contains($0.id) }
+            for index in tabs.indices where tabs[index].liveFolderID.map(extra.contains) == true {
+                tabs[index].liveFolderID = liveFolders[keep].id
+            }
+        }
+        // A row's tab stays the row's only while it can be: its folder there and in its Space, the tab
+        // neither pinned, in a folder, nor Incognito, and the only one for its row. Otherwise it's an
+        // ordinary tab again.
+        let folderSpaces = Dictionary(uniqueKeysWithValues: liveFolders.map { ($0.id, $0.spaceID) })
+        var rows = Set<String>()
+        for index in tabs.indices where tabs[index].liveFolderID != nil || tabs[index].liveFolderItemID != nil {
+            let tab = tabs[index]
+            let row = "\(tab.liveFolderID?.uuidString ?? "")/\(tab.liveFolderItemID ?? "")"
+            if tab.liveFolderID == nil || tab.liveFolderItemID == nil || folderSpaces[tab.liveFolderID!] != tab.spaceID
+                || tab.isPinned || tab.isIncognito || tab.folderID != nil || !rows.insert(row).inserted {
+                tabs[index].liveFolderID = nil
+                tabs[index].liveFolderItemID = nil
+            }
         }
     }
 }

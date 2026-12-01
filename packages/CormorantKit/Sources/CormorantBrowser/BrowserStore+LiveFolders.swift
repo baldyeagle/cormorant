@@ -96,9 +96,36 @@ extension BrowserStore {
 }
 
 extension BrowserStore {
-    /// Opens a live folder's row: the tab in its Space already on that page if there is one (switched
-    /// to), else a new tab there. Only a github.com page (see `GitHubPullRequest.hasGitHubURL`).
-    /// Returns the tab's ID.
+    /// Opens a live folder's row in the row's own tab, shown as the row (highlighted) rather than among
+    /// the other tabs: the one it opened before if it's still open, else a tab already on that page in
+    /// the folder's Space (taken in), else a new one. Only a github.com page. Returns the tab's ID.
+    @discardableResult
+    public func openLiveFolderItem(_ url: URL, item itemID: String, inLiveFolder folderID: UUID) -> UUID? {
+        guard isLoaded, url.scheme?.lowercased() == "https", url.host()?.lowercased() == "github.com",
+              let folder = state.liveFolder(folderID) else { return nil }
+        let spaceID = folder.spaceID
+        if let tab = state.liveFolderTab(folderID, item: itemID) {
+            if state.activeSpaceID != spaceID { switchToSpace(spaceID) }
+            activate(tab.id)
+            return tab.id
+        }
+        if let tab = state.tabs.first(where: {
+            $0.spaceID == spaceID && !$0.isPinned && !$0.isIncognito && $0.folderID == nil && !$0.isInLiveFolder
+                && LiveFolderWording.isSamePage($0.url, url)
+        }) {
+            changeState { $0.adopt(tab.id, intoLiveFolder: folderID, item: itemID) }
+            if state.activeSpaceID != spaceID { switchToSpace(spaceID) }
+            activate(tab.id)
+            return tab.id
+        }
+        if state.activeSpaceID != spaceID { switchToSpace(spaceID) }
+        guard let tabID = openLink(url, inBackground: false, inSpace: spaceID, from: nil, handoff: nil) else { return nil }
+        changeState { $0.adopt(tabID, intoLiveFolder: folderID, item: itemID) }
+        return tabID
+    }
+
+    /// Opens a github.com page (sign-in, the app's installations): the tab in the Space already on that
+    /// page if there is one (switched to), else a new tab there. Returns the tab's ID.
     @discardableResult
     public func openLiveFolderRow(_ url: URL, inSpace spaceID: UUID) -> UUID? {
         guard isLoaded, url.scheme?.lowercased() == "https", url.host()?.lowercased() == "github.com" else { return nil }

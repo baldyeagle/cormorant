@@ -347,10 +347,17 @@ struct LiveFolderPanel: View {
 /// A pull request as a row: the PR octicon (grey for a draft), its title, then "owner/repo #n" and its
 /// marks: place in a stack, review state, checks. The title is a stranger's text: never Markdown.
 struct PullRequestRow: View {
+    @Environment(BrowserStore.self) private var store
     let pullRequest: GitHubPullRequest
     let folder: LiveFolder
     let onOpen: () -> Void
     let onOpenInTab: () -> Void
+
+    /// The row's own tab is the one in front, whatever page of the pull request it's on.
+    private var isShown: Bool {
+        guard let tab = store.activeTab else { return false }
+        return tab.liveFolderID == folder.id && tab.liveFolderItemID == pullRequest.id
+    }
 
     var body: some View {
         Button(action: onOpen) {
@@ -375,8 +382,10 @@ struct PullRequestRow: View {
                     .foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 20)
+            .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            .background(isShown ? Color.primary.opacity(0.08) : .clear, in: .rect(cornerRadius: 14))
+            .padding(.horizontal, 6)
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
@@ -385,7 +394,7 @@ struct PullRequestRow: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: pullRequest.title))
         .accessibilityValue(LiveFolderWording.accessibilityValue(pullRequest))
-        .accessibilityAddTraits(.isButton)
+        .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier("LiveFolderRow")
     }
 
@@ -449,6 +458,12 @@ struct PullRequestMenu: View {
         } label: {
             Label("Hide from Folder", systemImage: "eye.slash")
         }
+        // Its tab, shown as this row rather than as a card: closed from here.
+        if let tab = store.state.liveFolderTab(folder.id, item: pullRequest.id) {
+            Section {
+                Button("Close Tab", systemImage: "xmark", role: .destructive) { store.close(tab.id) }
+            }
+        }
     }
 }
 
@@ -483,7 +498,7 @@ enum LiveFolderOpening {
     @discardableResult
     static func openInTab(_ pullRequest: GitHubPullRequest, folder: LiveFolder, store: BrowserStore) -> Bool {
         guard pullRequest.hasGitHubURL else { return false }
-        return store.openLiveFolderRow(pullRequest.url, inSpace: folder.spaceID) != nil
+        return store.openLiveFolderItem(pullRequest.url, item: pullRequest.id, inLiveFolder: folder.id) != nil
     }
 
     /// A github.com page (sign-in, the app's installations, its authorizations) in a tab in the live

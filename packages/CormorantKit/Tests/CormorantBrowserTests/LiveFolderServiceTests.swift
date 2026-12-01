@@ -23,6 +23,7 @@ private final class ScriptedGitHub: HTTPTransport {
             $0.requests.append(request)
             switch url {
             case GitHubClient.endpoint: return $0.graphQL.isEmpty ? .status(502, [:]) : $0.graphQL.removeFirst()
+            case GitHubClient.userURL: return .body(#"{"login":"octocat"}"#)
             case GitHubClient.installationsURL:
                 return .body(#"{"installations":[{"account":{"login":"octocat","type":"User"}},{"account":{"login":"octo-org","type":"Organization"}}]}"#)
             case GitHubDeviceFlow.codeURL:
@@ -291,6 +292,7 @@ struct LiveFolderServiceTests {
         #expect(try rig.tokens.token() == GitHubToken(accessToken: "ghu_new"))
         #expect(rig.folders.signIn == nil)
         #expect(rig.folders.installations.map(\.login) == ["octocat", "octo-org"])
+        #expect(rig.folders.login == "octocat")
         #expect(rig.folders.status(folder.id).counts[.owner(GitHubOwner(login: "octo-org", isOrganization: true))] == nil,
                 "not counted until installations were known; next refresh counts it")
 
@@ -298,6 +300,65 @@ struct LiveFolderServiceTests {
         #expect(try rig.tokens.token() == nil)
         #expect(!rig.folders.isSignedIn)
         #expect(rig.folders.rows(try #require(rig.store.state.liveFolder(folder.id))).isEmpty)
+    }
+
+    @Test func aSignInFromAnotherDeviceLearnsItsLoginWithNoFolderToRefresh() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        #expect(rig.folders.login == "", "a token, no login known")
+        await rig.folders.refreshInstallations()
+        #expect(rig.folders.login == "octocat")
+        #expect(rig.github.graphQLRequests == 0)
+    }
+
+    @Test func aFolderThatTurnsUpIsFetchedForAtOnce() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        try await until { rig.folders.status(folder.id).pullRequests.count == 1 }
+        #expect(rig.github.graphQLRequests == 1)
+    }
+
+    @Test func aRowOpensInItsOwnTabWhichIsListedOnlyWhileItsRowIsntShownHere() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        let url = URL(string: "https://github.com/octo/app/pull/1")!
+
+        let first = try #require(rig.store.openLiveFolderItem(url, item: "PR_a", inLiveFolder: folder.id))
+        let again = rig.store.openLiveFolderItem(url, item: "PR_a", inLiveFolder: folder.id)
+        #expect(again == first, "the row's tab, not another")
+        #expect(rig.store.state.activeTabID == first)
+        #expect(!rig.store.listedTabs.contains { $0.id == first }, "shown as its row")
+
+        // Hidden: its row isn't drawn, so its tab is listed, still the row's for when it's back.
+        let pr = try #require(rig.folders.status(folder.id).pullRequests.first)
+        rig.folders.hide(pr, in: folder.id, for: .oneHour)
+        #expect(rig.store.listedTabs.contains { $0.id == first })
+        rig.folders.unhide(pr.id, in: folder.id)
+        #expect(!rig.store.listedTabs.contains { $0.id == first })
+
+        // The GitHub switch off on this device: no rows here, every tab listed.
+        rig.store.set(Settings.gitHubLiveFolders, to: false, at: .device)
+        #expect(rig.store.listedTabs.contains { $0.id == first })
+        rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .device)
+
+        // Merged: a refresh without it lists its tab; it stays the row's in case it was a miss.
+        rig.github.answerGraphQL(answer(mine: []))
+        rig.advance(120)
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.listedTabs.contains { $0.id == first })
+        #expect(rig.store.state.tab(first)?.isInLiveFolder == true)
+
+        // Signed out: listed.
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(!rig.store.listedTabs.contains { $0.id == first })
+        rig.folders.signOut()
+        #expect(rig.store.listedTabs.contains { $0.id == first })
     }
 
     @Test func aRelaunchShowsTheLastListAtOnce() async throws {

@@ -202,8 +202,9 @@ private struct PullRequestRow: View {
     @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
-        let shownURL = context.shownTabID.flatMap { id in context.store.state.tabs.first { $0.id == id } }?.url
-        let isShown = LiveFolderWording.isSamePage(shownURL, pullRequest.url)
+        // The row's own tab is on screen, whatever page of the pull request it's on.
+        let shownTab = context.shownTabID.flatMap { context.store.state.tab($0) }
+        let isShown = shownTab?.liveFolderID == folder.id && shownTab?.liveFolderItemID == pullRequest.id
         let draft = pullRequest.isDraft
         HStack(alignment: .firstTextBaseline, spacing: 9) {
             (draft ? Octicon.draft : Octicon.pullRequest).image(size: 14)
@@ -232,7 +233,7 @@ private struct PullRequestRow: View {
         .onHover { hovering = $0 }
         .onTapGesture {
             guard pullRequest.hasGitHubURL else { return }
-            context.store.openLiveFolderRow(pullRequest.url, inSpace: folder.spaceID)
+            context.store.openLiveFolderItem(pullRequest.url, item: pullRequest.id, inLiveFolder: folder.id)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: pullRequest.title))

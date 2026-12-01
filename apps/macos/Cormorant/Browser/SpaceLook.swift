@@ -67,6 +67,15 @@ struct SpaceBadge: View {
             SpaceBadgeImages.badge(space.icon, color: space.color, side: 16, size: CGSize(width: 16, height: 16))
         }
     }
+
+    /// For a pop-up button's items: a closed pop-up sets its image right against its title, so this
+    /// one carries room after it (`MenuImages.pickerGap`).
+    static func pickerImage(for space: Space) -> NSImage {
+        MenuImages.image(key: "picker/space/\(space.icon.rawValue)/\(space.color.rawValue)") {
+            SpaceBadgeImages.badge(space.icon, color: space.color, side: 16, size: CGSize(width: 16, height: 16))
+                .padding(.trailing, MenuImages.pickerGap)
+        }
+    }
 }
 
 /// Space badges, drawn once off screen and then shown pixel for pixel, a pixel wider or taller where
@@ -156,13 +165,6 @@ enum SpaceBadgeImages {
         return CGPoint(x: x, y: y)
     }
 
-    /// For a pop-up button's items: a closed pop-up sets its image right against its title, so this
-    /// one carries room after it (`MenuImages.pickerGap`).
-    static func pickerImage(for space: Space) -> NSImage {
-        MenuImages.image(key: "picker/space/\(space.icon.rawValue)/\(space.color.rawValue)") {
-            SpaceBadge(space: space, side: 16).padding(.trailing, MenuImages.pickerGap)
-        }
-    }
 }
 
 /// A profile's monogram: the first letter of its name, white on a circle of its color. Always a

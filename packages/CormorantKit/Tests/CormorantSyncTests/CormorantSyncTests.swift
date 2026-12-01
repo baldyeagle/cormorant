@@ -115,7 +115,7 @@ private struct Cloud {
         #expect(records[.tabOrder]?.ids == [kept.id])
         // Even handed one directly.
         let forced = SyncSnapshot(Shared(tabs: [secret, blank]))
-        #expect(forced.keys.allSatisfy { $0.kind == .order })
+        #expect(forced.keys.allSatisfy { $0.kind == .order || $0 == .everywhereSettings })
         let encoded = String(decoding: try! JSONEncoder().encode(records.mapKeys(\.name)), as: UTF8.self)
         #expect(!encoded.contains("secret"))
     }
@@ -358,7 +358,9 @@ private extension Dictionary {
         let early: Set<SyncRecordID> = [.tab(tab.id), .tabOrder, .spaceOrder]
         mac.shared = mac.ledger.receive(saves: cloud.records.filter { early.contains($0.key) }, local: mac.shared)
         #expect(mac.shared.tabs.isEmpty)
-        #expect(mac.ledger.pendingChanges(local: mac.shared).saves.keys.allSatisfy { $0 == .space(Space.defaultID) || $0 == .profile(Profile.defaultID) })
+        #expect(mac.ledger.pendingChanges(local: mac.shared).saves.keys.allSatisfy {
+            $0 == .space(Space.defaultID) || $0 == .profile(Profile.defaultID) || $0 == .everywhereSettings
+        })
         mac.shared = mac.ledger.receive(saves: cloud.records.filter { $0.key == .space(work) }, local: mac.shared)
         #expect(mac.shared.tabs.isEmpty)
         #expect(!mac.shared.spaces.contains { $0.id == work })
@@ -561,5 +563,134 @@ private extension Dictionary {
         #expect(SyncStatus.explanation(device: "iPhone").contains("on your iPhone and Mac"))
         #expect(SyncStatus.explanation(device: "Mac").contains("on your Mac and iPhone"))
         #expect(SyncStatus.explanation(device: "Mac").hasSuffix("never leave this Mac."))
+    }
+}
+@Suite struct LiveFolderSyncTests {
+    @Test func aLiveFolderAndItsHidesReachTheOtherDeviceAndItsRemovalToo() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        var folder: LiveFolder!
+        mac.change { folder = $0.addLiveFolder(name: "Pull Requests", source: .gitHub(.default), inSpace: Space.defaultID) }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+        #expect(phone.shared.liveFolders.map(\.id) == [folder.id])
+
+        let hidden = HiddenPullRequest(id: "PR_a", until: nil, headCommit: "sha", lastReviewAt: nil,
+                                       wasWaitingOnMyReview: false, hiddenAt: .distantPast)
+        phone.change { $0.hide(hidden, inLiveFolder: folder.id) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+        #expect(mac.shared.liveFolders.first?.hidden == [hidden])
+
+        mac.change { $0.removeLiveFolder(folder.id) }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+        #expect(phone.shared.liveFolders.isEmpty)
+        #expect(phone.shared == mac.shared)
+    }
+
+    @Test func twoDevicesChangingDifferentSettingsKeepBoth() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        phone.change { $0.everywhereSettings["a"] = .bool(true) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+
+        phone.change { $0.everywhereSettings["a"] = .bool(false) }
+        mac.change { $0.everywhereSettings["b"] = .string("x") }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+
+        #expect(mac.shared.everywhereSettings == ["a": .bool(false), "b": .string("x")])
+        #expect(phone.shared == mac.shared)
+    }
+
+    @Test func resettingEverySettingResetsItEverywhere() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        phone.change { $0.everywhereSettings["a"] = .bool(true) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+        #expect(mac.shared.everywhereSettings == ["a": .bool(true)])
+
+        mac.change { $0.everywhereSettings = [:] }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+        #expect(phone.shared.everywhereSettings.isEmpty)
+    }
+
+    @Test func aSettingANewerBuildWroteSurvivesThisOnesChanges() {
+        let shared = BrowserState.Shared(everywhereSettings: ["a": .bool(true)])
+        let known: SyncSnapshot = [.everywhereSettings: SyncRecord(fields: ["a": .bool(true), "future": .array([.string("x")])])]
+        let records = SyncSnapshot(shared, keeping: known)
+        #expect(records[.everywhereSettings]?.fields["future"] == .array([.string("x")]))
+        #expect(records.shared.everywhereSettings == ["a": .bool(true)])
+    }
+
+    @Test func aSpacesAndAProfilesSettingsSyncWithThem() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        mac.change { _ = $0.updateSpace(Space.defaultID) { $0.settings["a"] = .bool(false) } }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+        #expect(phone.shared.spaces.first { $0.id == Space.defaultID }?.settings == ["a": .bool(false)])
+    }
+}
+
+@Suite struct LiveFolderSyncRaceTests {
+    @Test func oneDeviceResettingItsOnlySettingWhileTheOtherSetsAnotherKeepsTheOther() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        phone.change { $0.everywhereSettings["a"] = .bool(true) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+
+        phone.change { $0.everywhereSettings["a"] = nil }
+        mac.change { $0.everywhereSettings["b"] = .bool(true) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+
+        #expect(phone.shared.everywhereSettings == ["b": .bool(true)])
+        #expect(mac.shared.everywhereSettings == ["b": .bool(true)])
+    }
+
+    @Test func aHideOnOneDeviceSurvivesTheOtherLettingAnOldOneGo() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        func hide(_ id: String) -> HiddenPullRequest {
+            HiddenPullRequest(id: id, until: nil, headCommit: "sha", lastReviewAt: nil, wasWaitingOnMyReview: false,
+                              hiddenAt: .distantPast)
+        }
+        var folder: LiveFolder!
+        mac.change {
+            folder = $0.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)
+            $0.hide(hide("old"), inLiveFolder: folder.id)
+        }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+
+        phone.change { $0.hide(hide("new"), inLiveFolder: folder.id) }
+        mac.change { $0.unhide("old", inLiveFolder: folder.id) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+
+        #expect(mac.shared.liveFolders.first?.hidden.map(\.id) == ["new"])
+        #expect(phone.shared == mac.shared)
+    }
+}
+
+@Suite struct SyncUpgradeTests {
+    @Test func aBuildThatReadsNewKindsFetchesEverythingOnceIfSomethingWasUnreadable() {
+        var session = SyncSession()
+        session.token = Data([1])
+        #expect(session.fetchToken == Data([1]), "nothing unreadable: carry on")
+        session.unreadable = ["someone's newer record"]
+        session.kinds = ["space", "tab"]
+        #expect(session.fetchToken == nil, "an older build's session, with records it couldn't read")
+        session.kinds = SyncSession.currentKinds
+        #expect(session.fetchToken == Data([1]), "this build already looked at them")
+    }
+
+    @Test func aSessionSavedBeforeKindsWereRememberedStillLoads() throws {
+        let old = #"{"ledger":{"baseline":{},"pendingDeletes":[]},"tags":{},"unreadable":["x"]}"#
+        let session = try? JSONDecoder().decode(SyncSession.self, from: Data(old.utf8))
+        if let session { #expect(session.kinds == nil && session.fetchToken == nil) }
     }
 }

@@ -3,7 +3,7 @@ import Foundation
 // MARK: - What sync shares
 //
 // The part of the state every device holds the same: Spaces, profiles (their names, not their website
-// data), open tabs, their folders and the tab archive. Which Space and tab are in front stays each device's own, and
+// data), open tabs, their folders, live folders, settings set for everywhere and the tab archive. Which Space and tab are in front stays each device's own, and
 // so do Incognito's tabs and blank tabs (a new tab nothing was loaded in yet).
 
 extension BrowserState {
@@ -16,15 +16,25 @@ extension BrowserState {
         /// The folders `tabs` are in, oldest first (`Shared.sorted`): a folder has no place of its own,
         /// so no order to keep. Not one that only blank tabs are in: no other device would have a tab in it.
         public var folders: [Folder]
+        /// Oldest first (`Shared.sorted`).
+        public var liveFolders: [LiveFolder]
+        public var everywhereSettings: SettingValues
         public var archived: [ArchivedTab]
 
         public init(spaces: [Space] = [], profiles: [Profile] = [], tabs: [Tab] = [], folders: [Folder] = [],
-                    archived: [ArchivedTab] = []) {
+                    liveFolders: [LiveFolder] = [], everywhereSettings: SettingValues = [:], archived: [ArchivedTab] = []) {
             self.spaces = spaces
             self.profiles = profiles
             self.tabs = tabs
             self.folders = Self.sorted(folders)
+            self.liveFolders = Self.sorted(liveFolders)
+            self.everywhereSettings = everywhereSettings
             self.archived = archived
+        }
+
+        /// The one order live folders are compared in, on every device.
+        public static func sorted(_ folders: [LiveFolder]) -> [LiveFolder] {
+            folders.sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) }
         }
 
         /// The one order folders are compared in, on every device.
@@ -40,7 +50,7 @@ extension BrowserState {
         let shared = tabs.filter(Self.isShared)
         let used = Set(shared.compactMap(\.folderID))
         return Shared(spaces: spaces, profiles: profiles, tabs: shared, folders: folders.filter { used.contains($0.id) },
-                      archived: archived)
+                      liveFolders: liveFolders, everywhereSettings: everywhereSettings, archived: archived)
     }
 
     /// Replaces the shared part, as merged with another device's. Incognito's tabs and blank tabs stay,
@@ -60,6 +70,8 @@ extension BrowserState {
         tabs = incoming + kept
         let stillUsed = Set(kept.compactMap(\.folderID)).subtracting(shared.folders.map(\.id))
         folders = shared.folders + folders.filter { stillUsed.contains($0.id) }
+        liveFolders = shared.liveFolders
+        everywhereSettings = shared.everywhereSettings
         archived = shared.archived
         normalize()
         if hadActiveTab, activeTabID == nil { activeTabID = tabs(inSpace: activeSpaceID).first?.id }

@@ -1,11 +1,11 @@
 import CormorantCore
 import Foundation
 
-/// Names a synced record: a Space, a profile, an open tab, a folder, an archived tab, or one of the two lists
-/// that keep order. Only ever sent encrypted (`SyncCipher`).
+/// Names a synced record: a Space, a profile, an open tab, a folder, a live folder, an archived tab, the
+/// settings set for everywhere, or one of the two lists that keep order. Only ever sent encrypted (`SyncCipher`).
 public struct SyncRecordID: Hashable, Sendable, Codable, CustomStringConvertible {
     public enum Kind: String, Sendable, CaseIterable {
-        case space, profile, folder, tab, archived, order
+        case space, profile, folder, tab, archived, order, liveFolder, settings
     }
 
     /// `<kind>.<UUID>`, or `order.spaces` / `order.tabs`.
@@ -24,6 +24,9 @@ public struct SyncRecordID: Hashable, Sendable, Codable, CustomStringConvertible
     public static func folder(_ id: UUID) -> SyncRecordID { SyncRecordID(.folder, id.uuidString) }
     public static func tab(_ id: UUID) -> SyncRecordID { SyncRecordID(.tab, id.uuidString) }
     public static func archived(_ id: UUID) -> SyncRecordID { SyncRecordID(.archived, id.uuidString) }
+    public static func liveFolder(_ id: UUID) -> SyncRecordID { SyncRecordID(.liveFolder, id.uuidString) }
+    /// The settings set for everywhere: a field per setting, so two devices changing different ones merge.
+    public static let everywhereSettings = SyncRecordID(.settings, "everywhere")
     /// The Spaces' order: `ids` is every Space's ID.
     public static let spaceOrder = SyncRecordID(.order, "spaces")
     /// The open tabs' order (`BrowserState.tabs`): pins' order in their Space, and a list's.
@@ -46,8 +49,8 @@ public struct SyncRecordID: Hashable, Sendable, Codable, CustomStringConvertible
     }
 }
 
-/// A synced record's fields: the JSON of a `Space`, `Profile`, `Tab`, `Folder` or `ArchivedTab`, or `ids` for
-/// an order list.
+/// A synced record's fields: the JSON of a `Space`, `Profile`, `Tab`, `Folder`, `LiveFolder` or `ArchivedTab`,
+/// a setting's value per field for the settings, or `ids` for an order list.
 public struct SyncRecord: Hashable, Sendable, Codable {
     public var fields: [String: JSONValue]
 
@@ -73,7 +76,8 @@ extension SyncRecord {
         case .tab: SyncJSON.decode(Tab.self, from: fields) != nil
         case .archived: SyncJSON.decode(ArchivedTab.self, from: fields) != nil
         case .folder: SyncJSON.decode(Folder.self, from: fields) != nil
-        case .order: true
+        case .liveFolder: SyncJSON.decode(LiveFolder.self, from: fields) != nil
+        case .order, .settings: true
         }
     }
 
@@ -88,8 +92,8 @@ extension SyncRecord {
         return switch id.kind {
         case .tab: [reference("spaceID", SyncRecordID.space), reference("folderID", SyncRecordID.folder)].compactMap { $0 }
         case .space: [reference("profileID", SyncRecordID.profile)].compactMap { $0 }
-        case .folder: [reference("spaceID", SyncRecordID.space)].compactMap { $0 }
-        case .profile, .archived, .order: []
+        case .folder, .liveFolder: [reference("spaceID", SyncRecordID.space)].compactMap { $0 }
+        case .profile, .archived, .order, .settings: []
         }
     }
 }
@@ -119,14 +123,25 @@ extension SyncSnapshot {
         for profile in shared.profiles { add(.profile(profile.id), profile) }
         for tab in shared.tabs where BrowserState.isShared(tab) { add(.tab(tab.id), tab) }
         for folder in shared.folders { add(.folder(folder.id), folder) }
+        for folder in shared.liveFolders { add(.liveFolder(folder.id), folder) }
         for tab in shared.archived { add(.archived(tab.id), tab) }
+        // Each setting its own field, so two devices changing different ones merge, and resetting one is
+        // its field going. The record is always there, empty or not, and never deleted: a delete would
+        // win over another device setting something meanwhile. A field this build can't read (a newer
+        // build's kind of value) stays.
+        var settings = SyncJSON.fields(of: shared.everywhereSettings) ?? [:]
+        for (key, value) in known[.everywhereSettings]?.fields ?? [:] where settings[key] == nil && SyncJSON.setting(value) == nil {
+            settings[key] = value
+        }
+        self[.everywhereSettings] = SyncRecord(fields: settings)
         self[.spaceOrder] = SyncRecord(ids: shared.spaces.map(\.id))
         self[.tabOrder] = SyncRecord(ids: shared.tabs.filter(BrowserState.isShared).map(\.id))
     }
 
     /// The IDs `init(_:)` gives `shared`'s records, without building them.
     static func ids(of shared: BrowserState.Shared) -> Set<SyncRecordID> {
-        var ids: Set<SyncRecordID> = [.spaceOrder, .tabOrder]
+        var ids: Set<SyncRecordID> = [.spaceOrder, .tabOrder, .everywhereSettings]
+        ids.formUnion(shared.liveFolders.map { .liveFolder($0.id) })
         ids.formUnion(shared.spaces.map { .space($0.id) })
         ids.formUnion(shared.profiles.map { .profile($0.id) })
         ids.formUnion(shared.tabs.filter(BrowserState.isShared).map { .tab($0.id) })
@@ -155,6 +170,8 @@ extension SyncSnapshot {
             profiles: models(.profile, Profile.self).sorted { ($0.createdAt, $0.id.uuidString) < ($1.createdAt, $1.id.uuidString) },
             tabs: ordered(models(.tab, Tab.self).filter(BrowserState.isShared), by: .tabOrder),
             folders: models(.folder, Folder.self),
+            liveFolders: models(.liveFolder, LiveFolder.self),
+            everywhereSettings: (self[.everywhereSettings]?.fields ?? [:]).compactMapValues(SyncJSON.setting),
             archived: models(.archived, ArchivedTab.self).sorted { ($0.archivedAt, $0.id.uuidString) < ($1.archivedAt, $1.id.uuidString) }
         )
     }

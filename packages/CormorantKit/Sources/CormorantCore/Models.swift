@@ -15,11 +15,14 @@ public struct Space: Identifiable, Hashable, Codable, Sendable {
     public var archivePolicyBeforeOff: ArchivePolicy?
     /// Set while the Space is archived: kept with its tabs, but out of switching.
     public var archivedAt: Date?
+    /// Settings set for this Space (see `SettingLevels.swift`).
+    public var settings: SettingValues
     public let createdAt: Date
 
     public init(id: UUID = UUID(), name: String, icon: SpaceIcon = .house, color: Swatch = .teal,
                 profileID: UUID = Profile.defaultID, archivePolicy: ArchivePolicy = .oneDay,
-                archivePolicyBeforeOff: ArchivePolicy? = nil, archivedAt: Date? = nil, createdAt: Date = .now) {
+                archivePolicyBeforeOff: ArchivePolicy? = nil, archivedAt: Date? = nil, settings: SettingValues = [:],
+                createdAt: Date = .now) {
         self.id = id
         self.name = name
         self.icon = icon
@@ -28,6 +31,7 @@ public struct Space: Identifiable, Hashable, Codable, Sendable {
         self.archivePolicy = archivePolicy
         self.archivePolicyBeforeOff = archivePolicyBeforeOff
         self.archivedAt = archivedAt
+        self.settings = settings
         self.createdAt = createdAt
     }
 
@@ -165,8 +169,17 @@ extension Space {
             archivePolicy: (try? container.decodeIfPresent(ArchivePolicy.self, forKey: .archivePolicy)) ?? .oneDay,
             archivePolicyBeforeOff: (try? container.decodeIfPresent(ArchivePolicy.self, forKey: .archivePolicyBeforeOff)),
             archivedAt: try container.decodeIfPresent(Date.self, forKey: .archivedAt),
+            settings: Profile.settings(in: container, forKey: .settings),
             createdAt: try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast
         )
+    }
+}
+
+extension Profile {
+    /// A `settings` field, each value read on its own: one this build can't read costs only itself.
+    static func settings<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) -> SettingValues {
+        ((try? container.decodeIfPresent([String: Lenient<SettingValue>].self, forKey: key)) ?? [:])
+            .compactMapValues(\.value)
     }
 }
 

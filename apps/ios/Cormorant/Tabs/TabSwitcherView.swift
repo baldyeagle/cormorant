@@ -1,13 +1,15 @@
 import CormorantBrowser
 import CormorantCore
+import CormorantLiveFolders
 import OSLog
 import SwiftUI
 
 /// Full-screen card stack of the active Space's tabs and folders, under a row of its pins (`PinnedRow`).
 /// The most recently viewed card sits on top. A folder's card shows its tabs' cards on their own; a
-/// pinned folder's tile opens its panel over the switcher.
+/// pinned folder's tile opens its panel over the switcher, and so does a live folder's.
 struct TabSwitcherView: View {
     @Environment(BrowserStore.self) private var store
+    @Environment(LiveFolders.self) private var liveFolders
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -31,20 +33,28 @@ struct TabSwitcherView: View {
     /// The pinned folder whose panel is up, from its tile.
     @State private var panel: PanelRequest?
     @State private var folderPrompt: FolderPrompt?
+    /// The live folder whose panel is up, from its tile.
+    @State private var livePanel: PanelRequest?
+    @State private var showsLiveFolderSettings = false
+    @State private var showsGitHubSignIn = false
     /// Cards being closed, which fly up as they go; a card leaving otherwise (into a folder) fades.
     @State private var closing: Set<UUID> = []
 
     var body: some View {
         let pinRow = store.pinRow
+        let liveTiles = self.liveTiles
         NavigationStack {
           VStack(spacing: 0) {
-            if !pinRow.isEmpty {
+            if !pinRow.isEmpty || !liveTiles.isEmpty {
                 PinnedRow(items: pinRow, accent: accent,
                           onOpen: { tab, frame in open(tab, from: frame, tilt: 0) },
                           onOpenFolder: { folder, frame in openPanel(folder, from: frame) },
                           onMove: { tab, spaceID in move(tab, to: spaceID) },
                           onClose: { close($0) },
-                          onFolderPrompt: { folderPrompt = $0 })
+                          onFolderPrompt: { folderPrompt = $0 },
+                          liveFolders: liveTiles,
+                          onOpenLiveFolder: { folder, frame in openLivePanel(folder, from: frame) },
+                          onLiveFolderSettings: { showsLiveFolderSettings = true })
                     // Another Space's pins replace these whole, as its cards do.
                     .id(store.state.activeSpaceID)
                     .transition(.opacity)
@@ -186,10 +196,20 @@ struct TabSwitcherView: View {
         .onDisappear { presence.isPresented = false }
         .background(PresenceAnchor(presence: presence))
         .overlay { folderPanel }
+        .overlay { liveFolderPanel }
+        .sheet(isPresented: $showsLiveFolderSettings) {
+            SettingsView(opensLiveFolders: true)
+        }
+        .sheet(isPresented: $showsGitHubSignIn) {
+            GitHubSignInSheet()
+        }
         .onChange(of: store.state.activeSpaceID) {
             openFolderID = nil
             panel = nil
+            livePanel = nil
         }
+        // A live folder that goes (deleted, moved, its switch turned off) takes its panel with it.
+        .onChange(of: livePanelFolder?.id) { _, id in if id == nil { livePanel = nil } }
         // A folder that goes (closed, ungrouped, emptied, pinned or unpinned) takes its view with it.
         .onChange(of: shownFolder?.folder.id) { _, id in if id == nil { openFolderID = nil } }
         .onChange(of: panelFolder?.folder.id) { _, id in if id == nil { panel = nil } }
@@ -326,6 +346,70 @@ struct TabSwitcherView: View {
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
+    }
+
+    /// The active Space's live folders that show (GitHub's switch on for them).
+    private var liveTiles: [LiveFolder] {
+        store.activeLiveFolders.filter { liveFolders.isEnabled($0) }
+    }
+
+    /// The live folder whose panel is up, while it shows here.
+    private var livePanelFolder: LiveFolder? {
+        guard let livePanel else { return nil }
+        return liveTiles.first { $0.id == livePanel.folderID }
+    }
+
+    private func openLivePanel(_ folder: LiveFolder, from frame: CGRect) {
+        guard opening == nil else { return }
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.35, bounce: 0.15)) {
+            livePanel = PanelRequest(folderID: folder.id, tile: frame)
+        }
+    }
+
+    private func closeLivePanel() {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.28)) { livePanel = nil }
+    }
+
+    /// A live folder's panel, as a pinned folder's: over the blurred switcher, from its tile and back.
+    private var liveFolderPanel: some View {
+        GeometryReader { geometry in
+            let bounds = geometry.frame(in: .global)
+            ZStack {
+                if let request = livePanel, let folder = livePanelFolder {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .ignoresSafeArea()
+                        .onTapGesture(perform: closeLivePanel)
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
+                    let zoom = FolderPanelZoom(
+                        offset: request.tile == .zero ? .zero
+                            : CGSize(width: request.tile.midX - bounds.midX, height: request.tile.midY - bounds.midY),
+                        scale: reduceMotion ? 1 : 0.2, opacity: 0)
+                    LiveFolderPanel(folder: folder, accent: accent,
+                                    onOpen: { pullRequest in
+                                        LiveFolderOpening.open(pullRequest, folder: folder, store: store) {
+                                            openLiveRowInTab(pullRequest, folder: folder)
+                                        }
+                                    },
+                                    onOpenInTab: { openLiveRowInTab($0, folder: folder) },
+                                    onSettings: { showsLiveFolderSettings = true },
+                                    onSignIn: { showsGitHubSignIn = true },
+                                    onDismiss: closeLivePanel)
+                        .frame(width: min(geometry.size.width - 48, 380))
+                        .frame(maxHeight: geometry.size.height * 0.72)
+                        .transition(.modifier(active: zoom, identity: FolderPanelZoom(offset: .zero, scale: 1, opacity: 1)))
+                }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+        }
+    }
+
+    /// The pull request's tab (the one already on it, or a new one) in the folder's Space, and the
+    /// switcher goes down onto it.
+    private func openLiveRowInTab(_ pullRequest: GitHubPullRequest, folder: LiveFolder) {
+        guard opening == nil, LiveFolderOpening.openInTab(pullRequest, folder: folder, store: store) else { return }
+        dismiss()
     }
 
     private func close(_ tab: CormorantCore.Tab) {

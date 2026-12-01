@@ -2,9 +2,86 @@ import CormorantBrowser
 import CormorantSync
 import SwiftUI
 
-/// The Settings window (⌘,): iCloud sync's switch and how it's going. Where this build can't sync
-/// (signing off), it says so.
+/// The Settings window's pages, in its sidebar's order.
+enum SettingsPage: String, CaseIterable, Identifiable {
+    case search, tabs, sync, liveFolders
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .search: "Search"
+        case .tabs: "Tabs"
+        case .sync: "Sync"
+        case .liveFolders: "Live Folders"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .search: "magnifyingglass"
+        case .tabs: "square.on.square"
+        case .sync: "icloud.fill"
+        case .liveFolders: "folder.fill"
+        }
+    }
+
+    var color: Color {
+        switch self {
+        case .search: Color(red: 0, green: 0.533, blue: 1)
+        case .tabs: Color(red: 0.949, green: 0.443, blue: 0.11)
+        case .sync: Color(red: 0.369, green: 0.361, blue: 0.902)
+        case .liveFolders: Color(red: 0.039, green: 0.608, blue: 0.659)
+        }
+    }
+}
+
+/// Which page the Settings window shows: a menu elsewhere (a live folder's) can open it on its page.
+@Observable
+final class SettingsNavigation {
+    var page: SettingsPage = .search
+}
+
+/// The Settings window (⌘,): its pages down the side, as System Settings has them.
 struct SettingsWindow: View {
+    let store: BrowserStore
+    @Environment(SettingsNavigation.self) private var navigation
+
+    var body: some View {
+        NavigationSplitView {
+            List(selection: Binding(get: { navigation.page }, set: { if let page = $0 { navigation.page = page } })) {
+                ForEach(SettingsPage.allCases) { page in
+                    Label {
+                        Text(page.title)
+                    } icon: {
+                        Image(systemName: page.symbol)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 20, height: 20)
+                            .background(page.color.gradient, in: .rect(cornerRadius: 5))
+                    }
+                    .tag(page)
+                }
+            }
+            .navigationSplitViewColumnWidth(190)
+            .toolbar(removing: .sidebarToggle)
+        } detail: {
+            Group {
+                switch navigation.page {
+                case .search: SearchSettings(settings: store.settings)
+                case .tabs: TabsSettings(store: store)
+                case .sync: SyncSettings(store: store)
+                case .liveFolders: LiveFoldersSettings(store: store)
+                }
+            }
+            .navigationTitle(navigation.page.title)
+        }
+        .frame(width: 740, height: 560)
+    }
+}
+
+/// iCloud sync's switch and how it's going. Where this build can't sync (signing off), it says so.
+private struct SyncSettings: View {
     let store: BrowserStore
 
     var body: some View {
@@ -43,7 +120,5 @@ struct SettingsWindow: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 440)
-        .fixedSize(horizontal: false, vertical: true)
     }
 }

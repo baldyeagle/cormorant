@@ -1,5 +1,6 @@
 import CormorantBrowser
 import CormorantCore
+import CormorantLiveFolders
 import SwiftUI
 
 /// A pinned tab as a tile: its pinned site's icon on a rounded square, its name under it. Ringed in
@@ -127,8 +128,9 @@ struct RenamePinAlert: ViewModifier {
 }
 
 /// The switcher's row of the Space's pins (`BrowserStore.pinRow`), above its cards: the tiles, then
-/// the pinned list's pins as tiles and its folders as folder tiles. Tap a pin to open it, a folder to
-/// open its panel; long-press either for its menu; drag a pin onto another to take its place.
+/// the pinned list's pins as tiles and its folders as folder tiles, then its live folders. Tap a pin to
+/// open it, a folder to open its panel; long-press any for its menu; drag a pin onto another to take
+/// its place.
 struct PinnedRow: View {
     @Environment(BrowserStore.self) private var store
     let items: [SidebarItem]
@@ -140,6 +142,12 @@ struct PinnedRow: View {
     let onMove: (CormorantCore.Tab, UUID) -> Void
     let onClose: (CormorantCore.Tab) -> Void
     let onFolderPrompt: (FolderPrompt) -> Void
+    /// The Space's live folders shown here (GitHub's switch on), after the pins.
+    var liveFolders: [LiveFolder] = []
+    /// The live folder's tile on screen, for the panel that grows from it.
+    var onOpenLiveFolder: (LiveFolder, CGRect) -> Void = { _, _ in }
+    var onLiveFolderSettings: () -> Void = {}
+    @Environment(LiveFolders.self) private var liveFolderService
     @State private var frames: [UUID: CGRect] = [:]
     @State private var renaming: UUID?
 
@@ -152,6 +160,7 @@ struct PinnedRow: View {
                     case .folder(let folder, let tabs): folderTile(folder, tabs: tabs)
                     }
                 }
+                ForEach(liveFolders) { liveFolderTile($0) }
             }
             .padding(.horizontal, 20)
             // Room for the ring and the slash badge.
@@ -235,6 +244,29 @@ struct PinnedRow: View {
             Button("Unpin Folder") { store.moveFolder(folder.id, toPinned: false) }
             Button("Ungroup") { store.ungroupFolder(folder.id) }
             Button("Close Folder") { store.closeFolder(folder.id) }
+        }
+    }
+
+    private func liveFolderTile(_ folder: LiveFolder) -> some View {
+        let status = LiveFolderWording.status(liveFolderService.status(folder.id),
+                                              isRefreshing: liveFolderService.refreshing.contains(folder.id), now: .now)
+        return Button {
+            onOpenLiveFolder(folder, frames[folder.id] ?? .zero)
+        } label: {
+            LiveFolderTile(folder: folder, accent: accent)
+        }
+        .buttonStyle(.plain)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames[folder.id] = $0 }
+        .contextMenu {
+            LiveFolderMenu(folder: folder, showsStatus: true, onSettings: onLiveFolderSettings)
+        }
+        .accessibilityLabel(folder.name)
+        .accessibilityValue(liveFolderService.isSignedIn ? "Live folder, \(status)" : "Live folder, not signed in")
+        .accessibilityHint("Opens this live folder")
+        .accessibilityIdentifier("LiveFolderTile")
+        .accessibilityActions {
+            Button("Refresh") { Task { await liveFolderService.refresh(folder.id, force: true) } }
+            Button("Live Folder Settings", action: onLiveFolderSettings)
         }
     }
 

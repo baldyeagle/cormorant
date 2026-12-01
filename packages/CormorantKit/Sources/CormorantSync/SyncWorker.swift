@@ -140,7 +140,7 @@ actor SyncWorker {
             for _ in 0..<8 {
                 let changes: SyncCloudChanges
                 do {
-                    changes = try await cloud.fetch(since: session.token)
+                    changes = try await cloud.fetch(since: session.fetchToken)
                 } catch SyncCloudError.tokenExpired {
                     guard epoch == self.epoch else { return nil }
                     session.token = nil

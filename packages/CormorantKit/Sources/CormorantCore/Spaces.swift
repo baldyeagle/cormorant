@@ -7,12 +7,16 @@ public struct Profile: Identifiable, Hashable, Codable, Sendable {
     public let id: UUID
     public var name: String
     public var color: Swatch
+    /// Settings set for this profile's Spaces (see `SettingLevels.swift`).
+    public var settings: SettingValues
     public let createdAt: Date
 
-    public init(id: UUID = UUID(), name: String, color: Swatch = .blue, createdAt: Date = .now) {
+    public init(id: UUID = UUID(), name: String, color: Swatch = .blue, settings: SettingValues = [:],
+                createdAt: Date = .now) {
         self.id = id
         self.name = name
         self.color = color
+        self.settings = settings
         self.createdAt = createdAt
     }
 
@@ -35,6 +39,7 @@ extension Profile {
             id: try container.decode(UUID.self, forKey: .id),
             name: try container.decodeIfPresent(String.self, forKey: .name) ?? "",
             color: try container.decodeIfPresent(Swatch.self, forKey: .color) ?? .blue,
+            settings: Self.settings(in: container, forKey: .settings),
             createdAt: try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast
         )
     }
@@ -166,6 +171,7 @@ extension BrowserState {
         }
         normalizePins()
         normalizeFolders()
+        normalizeLiveFolders()
         if let activeTabID, !tabs.contains(where: { $0.id == activeTabID }) {
             self.activeTabID = nil
         }

@@ -1,0 +1,380 @@
+import CormorantCore
+import Foundation
+
+// MARK: - Fetching a GitHub live folder
+//
+// One GraphQL request per refresh: an aliased `search` per filter (`s0`, `s1`, …), the signed-in
+// login, and the rate limit, for a few points of the hourly 5,000 (each pull request's last review is
+// a list of its own, which takes five searches from 1 point to 3; measured 2026-12-01). Checks come from the pull
+// request's own `statusCheckRollup`: reaching them through `commits` needs the app to read code
+// (Contents), which it doesn't ask for (GitHub refuses that field, checked 2026-12-01). GitHub's GraphQL API, never
+// its HTML: Arc's live folder parsed github.com's pages and broke when they changed.
+//
+// Besides the folder's own searches, the same request asks which pull requests wait on the user's
+// review (to mark them, whichever filter found them) and, for Settings, how many a filter that's off
+// would add: counts only, no pull requests.
+//
+// What comes back is read leniently: a pull request that can't be read is skipped, not the folder, and
+// a search that fails costs its own filter's pull requests, not the others'. Only an answer with none of
+// it readable is an error (`GitHubError.responseChanged`), and the caller keeps showing what it had.
+
+public struct GitHubClient: Sendable {
+    public static let endpoint = URL(string: "https://api.github.com/graphql")!
+    /// Per search (GitHub allows up to 100): more than a sidebar can usefully list. More than this
+    /// and the filter is `truncated`.
+    public static let pageSize = 50
+    /// The longest a rate limit is waited out before trying again, whatever GitHub's answer says, so a
+    /// bad date can't stop a folder refreshing for good.
+    static let longestWait: TimeInterval = 60 * 60
+
+    private let transport: any HTTPTransport
+    private let now: @Sendable () -> Date
+
+    public init(transport: any HTTPTransport = URLSessionTransport(), now: @escaping @Sendable () -> Date = { .now }) {
+        self.transport = transport
+        self.now = now
+    }
+
+    /// The open pull requests the folder's filters find, each once, and how many each filter matches,
+    /// `alsoCounting` too (filters that are off, for Settings). Throws `GitHubError`, or `CancellationError`.
+    public func pullRequests(for filters: GitHubPullRequestFilters, alsoCounting: [GitHubSearch.Filter] = [],
+                             token: String) async throws -> GitHubPullRequestResults {
+        let planned = Self.plan(filters, alsoCounting: alsoCounting)
+        if planned.isEmpty { return GitHubPullRequestResults() }
+        let request = Self.request(for: planned, token: token)
+        let (data, response) = try await send(request, with: transport, unreachable: GitHubError.offline)
+        guard let http = response as? HTTPURLResponse else { throw GitHubError.responseChanged("Not an HTTP response") }
+        let now = now()
+        try Self.checkStatus(http, now: now)
+        return try Self.results(from: data, planned: planned, response: http, now: now)
+    }
+
+    /// The accounts and organizations the GitHub App is installed on that the signed-in account can
+    /// see, in GitHub's order: what "Everything open in …" offers, and "Installed on …" names.
+    public func installations(token: String) async throws -> [GitHubOwner] {
+        var request = URLRequest(url: Self.installationsURL)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        request.timeoutInterval = 30
+        let (data, response) = try await send(request, with: transport, unreachable: GitHubError.offline)
+        guard let http = response as? HTTPURLResponse else { throw GitHubError.responseChanged("Not an HTTP response") }
+        try Self.checkStatus(http, now: now())
+        struct Page: Decodable {
+            struct Installation: Decodable { var account: Account? }
+            struct Account: Decodable {
+                var login: String
+                var type: String?
+            }
+            var installations: [Installation]
+        }
+        guard let page = try? JSONDecoder().decode(Page.self, from: data) else {
+            throw GitHubError.responseChanged("Unreadable installations")
+        }
+        return page.installations.compactMap(\.account).map {
+            GitHubOwner(login: $0.login, isOrganization: $0.type == "Organization")
+        }
+    }
+
+    /// At most 100 installations: more than one person has accounts and organizations.
+    public static let installationsURL = URL(string: "https://api.github.com/user/installations?per_page=100")!
+
+    // MARK: Request
+
+    /// What a search is for.
+    enum Use: Equatable {
+        /// Its pull requests are the folder's.
+        case shown
+        /// Only to mark which pull requests wait on the user's review (when that filter is off).
+        case marksReviewRequests
+        /// Only its count.
+        case countOnly
+    }
+
+    struct Planned: Equatable {
+        var search: GitHubSearch
+        var use: Use
+    }
+
+    static func plan(_ filters: GitHubPullRequestFilters, alsoCounting: [GitHubSearch.Filter]) -> [Planned] {
+        var planned = filters.searches.map { Planned(search: $0, use: .shown) }
+        if !planned.isEmpty, !planned.contains(where: { $0.search.filter == .reviewRequestedOfMe }),
+           let review = filters.search(for: .reviewRequestedOfMe) {
+            planned.append(Planned(search: review, use: .marksReviewRequests))
+        }
+        for filter in alsoCounting where !planned.contains(where: { $0.search.filter == filter }) {
+            if let search = filters.search(for: filter) { planned.append(Planned(search: search, use: .countOnly)) }
+        }
+        return planned
+    }
+
+    static func request(for planned: [Planned], token: String) -> URLRequest {
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 30
+        var variables: [String: String] = [:]
+        for (index, item) in planned.enumerated() { variables["q\(index)"] = item.search.query }
+        let body: [String: Any] = ["query": query(for: planned.map(\.use)), "variables": variables]
+        request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        return request
+    }
+
+    /// The GraphQL document: the queries go in as variables, so nothing in them needs escaping.
+    static func query(for uses: [Use]) -> String {
+        let parameters = uses.indices.map { "$q\($0): String!" }.joined(separator: ", ")
+        let searches = uses.enumerated().map { index, use in
+            let fields = switch use {
+            case .shown: "first: \(pageSize)) { issueCount nodes { __typename ...PR } }"
+            case .marksReviewRequests: "first: \(pageSize)) { issueCount nodes { ... on PullRequest { id } } }"
+            case .countOnly: "first: 0) { issueCount }"
+            }
+            return "  s\(index): search(type: ISSUE, query: $q\(index), \(fields)"
+        }
+        return """
+        query(\(parameters)) {
+          viewer { login }
+          rateLimit { remaining resetAt }
+        \(searches.joined(separator: "\n"))
+        }
+        fragment PR on PullRequest {
+          id number title url isDraft updatedAt reviewDecision headRefOid
+          repository { nameWithOwner }
+          author { __typename login }
+          statusCheckRollup { state }
+          stack { size }
+          stackEntry { position }
+          reviews(last: 1) { nodes { submittedAt } }
+        }
+        """
+    }
+
+    // MARK: Response
+
+    static func checkStatus(_ response: HTTPURLResponse, now: Date) throws {
+        let status = response.statusCode
+        if (200..<300).contains(status) { return }
+        if status == 401 { throw GitHubError.unauthorized }
+        if let sso = response.value(forHTTPHeaderField: "X-GitHub-SSO"), sso.hasPrefix("required") {
+            throw GitHubError.singleSignOnRequired(singleSignOnURL(sso))
+        }
+        if status == 429 || (status == 403 && isRateLimited(response)) {
+            throw GitHubError.rateLimited(resetAt: resetDate(response, now: now))
+        }
+        if status == 403 { throw GitHubError.forbidden }
+        if status >= 500 { throw GitHubError.server(status: status) }
+        throw GitHubError.responseChanged("HTTP \(status)")
+    }
+
+    private static func isRateLimited(_ response: HTTPURLResponse) -> Bool {
+        response.value(forHTTPHeaderField: "X-RateLimit-Remaining") == "0"
+            || response.value(forHTTPHeaderField: "Retry-After") != nil
+    }
+
+    private static func resetDate(_ response: HTTPURLResponse, now: Date) -> Date? {
+        if let retry = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init) {
+            return clamped(now.addingTimeInterval(retry), now: now)
+        }
+        return response.value(forHTTPHeaderField: "X-RateLimit-Reset").flatMap(TimeInterval.init)
+            .map { clamped(Date(timeIntervalSince1970: $0), now: now) }
+    }
+
+    /// `date`, kept between now and `longestWait` from now.
+    public static func clamped(_ date: Date, now: Date) -> Date {
+        min(max(date, now), now.addingTimeInterval(longestWait))
+    }
+
+    /// From `required; url=https://github.com/orgs/…/sso?authorization_request=…`; only a github.com
+    /// page over https, since it's opened for the user to sign in.
+    static func singleSignOnURL(_ header: String) -> URL? {
+        header.split(separator: ";").lazy
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix("url=") }
+            .flatMap { URL(string: String($0.dropFirst(4))) }
+            .flatMap { GitHubURL.isGitHub($0) ? $0 : nil }
+    }
+
+    static func results(from data: Data, planned: [Planned], response: HTTPURLResponse, now: Date) throws
+        -> GitHubPullRequestResults {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let envelope: Envelope
+        do {
+            envelope = try decoder.decode(Envelope.self, from: data)
+        } catch {
+            throw GitHubError.responseChanged("Unreadable response: \(error)")
+        }
+        let errors = envelope.errors ?? []
+        // Answered: the folder's own searches, or (when it has none) any of the counts.
+        let needed = planned.indices.filter { planned[$0].use == .shown }
+        let answered = (needed.isEmpty ? Array(planned.indices) : needed).filter { envelope.data?.searches[$0] != nil }
+        if answered.isEmpty {
+            if errors.contains(where: { $0.type == "RATE_LIMITED" }) {
+                throw GitHubError.rateLimited(resetAt: envelope.data?.rateLimit.map { clamped($0.resetAt, now: now) })
+            }
+            throw GitHubError.responseChanged(errors.first?.message ?? "No search results")
+        }
+
+        var results = GitHubPullRequestResults(
+            login: envelope.data?.viewer?.login,
+            rateLimit: envelope.data?.rateLimit.map { GitHubRateLimit(remaining: $0.remaining, resetAt: $0.resetAt) },
+            hidesSingleSignOnOrganizations: response.value(forHTTPHeaderField: "X-GitHub-SSO")?
+                .hasPrefix("partial-results") == true
+        )
+        var byID: [String: GitHubPullRequest] = [:]
+        var order: [String] = []
+        var waitingOnReview = Set<String>()
+        for (index, item) in planned.enumerated() {
+            let search = item.search
+            guard let connection = envelope.data?.searches[index] else {
+                if item.use == .shown { results.failed.insert(search.filter) }
+                continue
+            }
+            results.counts[search.filter] = connection.issueCount
+            if search.filter == .reviewRequestedOfMe { waitingOnReview.formUnion(connection.nodes.compactMap(\.id)) }
+            guard item.use == .shown else { continue }
+            if connection.issueCount > connection.nodes.count { results.truncated.insert(search.filter) }
+            for node in connection.nodes {
+                guard var pullRequest = node.pullRequest else {
+                    results.skipped += 1
+                    continue
+                }
+                if let existing = byID[pullRequest.id] {
+                    pullRequest = existing
+                } else {
+                    order.append(pullRequest.id)
+                }
+                pullRequest.matched.insert(search.filter)
+                byID[pullRequest.id] = pullRequest
+            }
+        }
+        results.pullRequests = order.compactMap { byID[$0] }
+            .map { pullRequest in
+                var pullRequest = pullRequest
+                pullRequest.isWaitingOnMyReview = waitingOnReview.contains(pullRequest.id)
+                return pullRequest
+            }
+            .sorted { ($0.updatedAt, $0.id) > ($1.updatedAt, $1.id) }
+        return results
+    }
+}
+
+// MARK: - Decoding
+
+private struct Envelope: Decodable {
+    var data: ResponseData?
+    var errors: [GraphQLError]?
+}
+
+private struct GraphQLError: Decodable {
+    var message: String?
+    var type: String?
+}
+
+/// `viewer`, `rateLimit`, and `s0`, `s1`, … each read on its own, so one that's missing or changed
+/// costs only itself.
+private struct ResponseData: Decodable {
+    struct Viewer: Decodable { var login: String }
+    struct RateLimit: Decodable {
+        var remaining: Int
+        var resetAt: Date
+    }
+
+    var viewer: Viewer?
+    var rateLimit: RateLimit?
+    /// By search index.
+    var searches: [Int: Connection] = [:]
+
+    private struct Key: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: Key.self)
+        viewer = try? container.decodeIfPresent(Viewer.self, forKey: Key(stringValue: "viewer"))
+        rateLimit = try? container.decodeIfPresent(RateLimit.self, forKey: Key(stringValue: "rateLimit"))
+        for key in container.allKeys where key.stringValue.hasPrefix("s") {
+            guard let index = Int(key.stringValue.dropFirst()),
+                  let connection = try? container.decodeIfPresent(Connection.self, forKey: key) else { continue }
+            searches[index] = connection
+        }
+    }
+}
+
+private struct Connection: Decodable {
+    var issueCount: Int
+    var nodes: [Node]
+
+    private enum CodingKeys: String, CodingKey { case issueCount, nodes }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        // A count-only search asks for no nodes.
+        nodes = try container.decodeIfPresent([Node].self, forKey: .nodes) ?? []
+        issueCount = (try? container.decode(Int.self, forKey: .issueCount)) ?? nodes.count
+    }
+}
+
+/// One search result: a pull request when it reads as one, else nil (and skipped); and its ID, which
+/// is all a search that only marks pull requests asks for.
+private struct Node: Decodable {
+    var pullRequest: GitHubPullRequest?
+    var id: String?
+
+    private struct ID: Decodable { var id: String }
+
+    private struct Raw: Decodable {
+        struct Repository: Decodable { var nameWithOwner: String }
+        struct Author: Decodable {
+            var __typename: String?
+            var login: String
+        }
+        struct Rollup: Decodable { var state: String? }
+        struct Stack: Decodable { var size: Int }
+        struct StackEntry: Decodable { var position: Int }
+        struct Reviews: Decodable { var nodes: [Review?]? }
+        struct Review: Decodable { var submittedAt: Date? }
+
+        var __typename: String?
+        var id: String
+        var number: Int
+        var title: String
+        var url: URL
+        var isDraft: Bool?
+        var updatedAt: Date
+        var reviewDecision: String?
+        var headRefOid: String?
+        var repository: Repository
+        var author: Author?
+        var statusCheckRollup: Rollup?
+        var stack: Stack?
+        var stackEntry: StackEntry?
+        var reviews: Reviews?
+    }
+
+    init(from decoder: any Decoder) throws {
+        id = (try? ID(from: decoder))?.id
+        guard let raw = try? Raw(from: decoder), raw.__typename == nil || raw.__typename == "PullRequest",
+              GitHubURL.isGitHub(raw.url) else {
+            pullRequest = nil
+            return
+        }
+        pullRequest = GitHubPullRequest(
+            id: raw.id, number: raw.number, title: raw.title, url: raw.url,
+            repository: raw.repository.nameWithOwner, author: raw.author?.login,
+            authorIsBot: raw.author?.__typename == "Bot", isDraft: raw.isDraft ?? false, updatedAt: raw.updatedAt,
+            reviewDecision: raw.reviewDecision.flatMap(GitHubPullRequest.ReviewDecision.init(rawValue:)),
+            checks: raw.statusCheckRollup?.state.flatMap(GitHubPullRequest.Checks.init(rawValue:)),
+            stack: raw.stack.flatMap { stack in
+                raw.stackEntry.flatMap { GitHubStack(position: $0.position, size: stack.size) }
+            },
+            headCommit: raw.headRefOid,
+            lastReviewAt: raw.reviews?.nodes?.last??.submittedAt
+        )
+    }
+}

@@ -1,3 +1,4 @@
+import CormorantCore
 import Foundation
 import os
 
@@ -60,6 +61,12 @@ enum SyncJSON {
             Date(timeIntervalSinceReferenceDate: try decoder.singleValueContainer().decode(Double.self))
         }
         return decoder
+    }
+
+    /// A setting's value from its field, or nil when this build can't read it.
+    static func setting(_ value: JSONValue) -> SettingValue? {
+        guard let data = try? encoder().encode(value) else { return nil }
+        return try? decoder().decode(SettingValue.self, from: data)
     }
 
     /// `value`'s JSON object, or nil when it doesn't encode as one. Remembered by value: the state's

@@ -308,16 +308,22 @@ struct TabRow: View {
     private var title: String { tab.isPinned ? tab.pinName : tab.displayTitle }
 }
 
+/// A site's icon, or its initial on grey until one arrives. In dark mode a dark mark with nothing
+/// behind it (GitHub's) is drawn white, or it would vanish into the sidebar.
 struct Favicon: View {
     let url: URL?
     let store: BrowserStore
     var size: CGFloat = 16
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         if let icon = store.favicons.icon(for: url, pixels: Int((size * displayScale).rounded())) {
+            let whitened = colorScheme == .dark && store.favicons.look(for: url)?.isDarkGlyph == true
             Image(decorative: icon, scale: displayScale)
+                .renderingMode(whitened ? .template : .original)
                 .resizable()
+                .foregroundStyle(.white)
                 .frame(width: size, height: size)
                 .clipShape(.rect(cornerRadius: size / 4))
         } else {

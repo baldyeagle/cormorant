@@ -3,15 +3,17 @@ import CormorantCore
 import CormorantLiveFolders
 import SwiftUI
 
-/// A pinned tab as a tile: its pinned site's icon on a rounded square, its name under it. Ringed in
-/// the Space's color while it's the tab on screen; a slash badge once it has left its pinned page (as
-/// Arc's slash before the title).
+/// A pinned tab as a tile: its pinned site's icon on a rounded square, its name under it. While it's
+/// the tab on screen, ringed in its icon's colours over a tint of them (as Arc's tile is), white round
+/// an icon drawn white, or the Space's color round a grey one; a slash badge once it has left its
+/// pinned page (as Arc's slash before the title).
 struct PinTile: View {
     let tab: CormorantCore.Tab
     let favicons: FaviconStore
     let isActive: Bool
     let accent: Color
     @ScaledMetric(relativeTo: .caption) private var scaledSide: CGFloat = 60
+    @Environment(\.colorScheme) private var colorScheme
 
     /// Grows with the text size, to a point: past it the row would show only two.
     private var side: CGFloat { min(scaledSide, 84) }
@@ -19,17 +21,20 @@ struct PinTile: View {
 
     var body: some View {
         let url = tab.pinnedURL ?? tab.url
+        let look = isActive ? favicons.look(for: url) : nil
         VStack(spacing: 6) {
-            FaviconView(favicons: favicons, url: url, host: url?.displayHost ?? "", side: side * 0.46, backsDarkIcons: true)
+            FaviconView(favicons: favicons, url: url, host: url?.displayHost ?? "", side: side * 0.46, whitensDarkGlyphs: true)
                 .frame(width: side, height: side)
-                .background(Color(.secondarySystemGroupedBackground), in: .rect(cornerRadius: radius, style: .continuous))
+                .background {
+                    ZStack {
+                        Color(.secondarySystemGroupedBackground)
+                        if let colors = look?.colors { IconTint(colors: colors) }
+                    }
+                    .clipShape(.rect(cornerRadius: radius, style: .continuous))
+                }
                 .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
                 .overlay {
-                    if isActive {
-                        RoundedRectangle(cornerRadius: radius + 4, style: .continuous)
-                            .strokeBorder(accent, lineWidth: 2.5)
-                            .padding(-4)
-                    }
+                    if isActive { ring(look) }
                 }
                 .overlay(alignment: .topTrailing) {
                     if tab.isAwayFromPin { awayBadge }
@@ -41,6 +46,20 @@ struct PinTile: View {
                 .frame(width: side + 10)
         }
         .contentShape(.rect)
+    }
+
+    private func ring(_ look: IconLook?) -> some View {
+        let ring = RoundedRectangle(cornerRadius: radius + 4, style: .continuous).strokeBorder(lineWidth: 2.5)
+        return Group {
+            if let colors = look?.borderColors(dark: colorScheme == .dark) {
+                IconColorsFill(colors: colors).mask(ring)
+            } else if look?.isDarkGlyph == true, colorScheme == .dark {
+                ring.foregroundStyle(.white.opacity(0.85))
+            } else {
+                ring.foregroundStyle(accent)
+            }
+        }
+        .padding(-4)
     }
 
     private var awayBadge: some View {

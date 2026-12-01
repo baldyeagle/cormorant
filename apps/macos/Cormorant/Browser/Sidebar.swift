@@ -24,6 +24,9 @@ struct Sidebar: View {
                 .padding(.horizontal, 10)
             SpacePages(store: store, commands: commands, swipe: swipe)
                 .padding(.top, 6)
+            // Ends the tabs above the bottom row, in line with the lines between them.
+            SidebarLine()
+                .padding(.horizontal, 10)
             footer
                 .padding(.horizontal, 10)
         }
@@ -355,7 +358,7 @@ private struct LibraryButton: View {
                 }
             }
         } label: {
-            Image(systemName: "books.vertical")
+            FooterGlyph(systemImage: "books.vertical")
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
@@ -364,6 +367,19 @@ private struct LibraryButton: View {
         .frame(width: 28, height: 28)
         .help("Library")
         .accessibilityLabel("Library")
+    }
+}
+
+/// The bottom row's Library and + glyphs, drawn the same height whatever the symbol's shape.
+struct FooterGlyph: View {
+    let systemImage: String
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .resizable()
+            .scaledToFit()
+            .fontWeight(.medium)
+            .frame(height: 16)
     }
 }
 

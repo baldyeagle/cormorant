@@ -45,20 +45,115 @@ struct SpaceBadge: View {
         self.side = side
     }
 
+    @Environment(\.displayScale) private var displayScale
+
     var body: some View {
+        Group {
+            if let image = SpaceBadgeImages.badge(icon, color: color, side: side, scale: displayScale) {
+                // Shifted, never resampled, should it land on a half pixel.
+                Image(decorative: image.image, scale: image.scale)
+                    .interpolation(.none)
+            } else {
+                SpaceBadgeImages.badge(icon, color: color, side: side, size: CGSize(width: side, height: side))
+            }
+        }
+        .accessibilityHidden(true)
+    }
+
+    /// The badge for a menu item, in its colors: menus draw SwiftUI symbols as templates. Square: drawn
+    /// at 2x, a fitted size of 16.5 points would be scaled down unevenly on a 1x screen.
+    static func menuImage(for space: Space) -> NSImage {
+        MenuImages.image(key: "space/\(space.icon.rawValue)/\(space.color.rawValue)") {
+            SpaceBadgeImages.badge(space.icon, color: space.color, side: 16, size: CGSize(width: 16, height: 16))
+        }
+    }
+}
+
+/// Space badges, drawn once off screen and then shown pixel for pixel, a pixel wider or taller where
+/// that centres the symbol.
+///
+/// SwiftUI lays a symbol out at the exact centre of its frame but draws it on whole pixels, so at 1x the
+/// glyph can sit half a pixel off centre, a different way for each symbol. A frame one pixel wider (or
+/// taller) moves its centre half a pixel, so each axis takes whichever of the two sizes has the glyph
+/// nearer the middle. The badge shown is drawn the way the measured glyph was, background and all in one
+/// image: on screen a symbol rounds differently than off screen, and a badge on a half pixel would round
+/// its background and its glyph apart.
+enum SpaceBadgeImages {
+    private static var sizes: [String: CGSize] = [:]
+    private static var badges: [String: (image: CGImage, scale: CGFloat)] = [:]
+
+    static func badge(_ icon: SpaceIcon, color: Swatch, side: CGFloat, size: CGSize) -> some View {
+        symbol(icon, side: side)
+            .frame(width: size.width, height: size.height)
+            .background(color.color, in: .rect(cornerRadius: side * 0.27))
+    }
+
+    /// Nil only if drawing fails, and the badge is then drawn in place.
+    static func badge(_ icon: SpaceIcon, color: Swatch, side: CGFloat, scale: CGFloat) -> (image: CGImage, scale: CGFloat)? {
+        let scale = max(scale, 1)
+        let key = "\(icon.rawValue)/\(color.rawValue)/\(side)/\(scale)"
+        if let badge = badges[key] { return badge }
+        let size = fittedSize(icon, side: side, scale: scale)
+        guard let image = draw(badge(icon, color: color, side: side, size: size), scale: scale) else { return nil }
+        badges[key] = (image, scale)
+        return (image, scale)
+    }
+
+    private static func symbol(_ icon: SpaceIcon, side: CGFloat) -> some View {
         Image(systemName: icon.rawValue)
             .font(.system(size: side * 0.55, weight: .semibold))
             .foregroundStyle(.white)
-            .frame(width: side, height: side)
-            .background(color.color, in: .rect(cornerRadius: side * 0.27))
-            .accessibilityHidden(true)
     }
 
-    /// The badge for a menu item, in its colors: menus draw SwiftUI symbols as templates.
-    static func menuImage(for space: Space) -> NSImage {
-        MenuImages.image(key: "space/\(space.icon.rawValue)/\(space.color.rawValue)") {
-            SpaceBadge(space: space, side: 16)
+    private static func fittedSize(_ icon: SpaceIcon, side: CGFloat, scale: CGFloat) -> CGSize {
+        let key = "\(icon.rawValue)/\(side)/\(scale)"
+        if let size = sizes[key] { return size }
+        let step = 1 / scale
+        var size = CGSize(width: side, height: side)
+        // An axis's offset depends only on that axis's length, so a square of each length settles both.
+        if let a = draw(symbol(icon, side: side).frame(width: side, height: side), scale: scale).flatMap(offCentre),
+           let b = draw(symbol(icon, side: side).frame(width: side + step, height: side + step), scale: scale).flatMap(offCentre) {
+            if abs(b.x) < abs(a.x) { size.width += step }
+            if abs(b.y) < abs(a.y) { size.height += step }
         }
+        sizes[key] = size
+        return size
+    }
+
+    private static func draw(_ content: some View, scale: CGFloat) -> CGImage? {
+        let renderer = ImageRenderer(content: content)
+        renderer.scale = scale
+        return renderer.cgImage
+    }
+
+    private static func offCentre(_ image: CGImage) -> CGPoint? {
+        let width = image.width, height = image.height
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        let drawn = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                                          bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drawn else { return nil }
+        var columns = [Double](repeating: 0, count: width), rows = [Double](repeating: 0, count: height)
+        for y in 0..<height {
+            for x in 0..<width {
+                let coverage = Double(pixels[(y * width + x) * 4 + 3]) / 255
+                columns[x] = max(columns[x], coverage)
+                rows[y] = max(rows[y], coverage)
+            }
+        }
+        func offset(_ profile: [Double]) -> Double? {
+            guard let first = profile.firstIndex(where: { $0 > 0.03 }),
+                  let last = profile.lastIndex(where: { $0 > 0.03 }) else { return nil }
+            let leading = Double(first) + 1 - profile[first]
+            let trailing = Double(profile.count) - (Double(last) + profile[last])
+            return (leading - trailing) / 2
+        }
+        guard let x = offset(columns), let y = offset(rows) else { return nil }
+        return CGPoint(x: x, y: y)
     }
 
     /// For a pop-up button's items: a closed pop-up sets its image right against its title, so this

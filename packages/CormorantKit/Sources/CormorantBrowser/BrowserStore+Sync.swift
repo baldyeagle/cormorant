@@ -94,6 +94,8 @@ extension BrowserStore {
         // Not a change of this device's to send.
         sharedSeenBySync = state.shared
         refreshAfterSync()
+        // The other device's new tabs, which haven't been loaded here.
+        fetchMissingFavicons()
     }
 
     /// The tab kept on its page while it was looked at is out of sight now (another tab is in front,

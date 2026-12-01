@@ -7,8 +7,11 @@ import UniformTypeIdentifiers
 import WebKit
 
 /// Site icons for the tab switcher and search rows, keyed by `FaviconSelector.hostKey(for:)`.
-/// Fetched after a page finishes loading and cached small on disk; all IO and decoding is off the
-/// main actor, and every failure just leaves the site without an icon.
+/// Fetched after a page finishes loading, and for a tab whose page isn't open here (one another
+/// device sent) without loading it (`fetchMissing`); kept small on disk, in Application Support
+/// (not Caches, which the system empties when storage runs low), until the site leaves the tabs,
+/// archive and history (`forgetSites`). All IO and decoding is off the main actor, and every failure
+/// just leaves the site without an icon.
 @MainActor
 @Observable
 public final class FaviconStore {
@@ -26,6 +29,13 @@ public final class FaviconStore {
     nonisolated static let maxImagesPerFile = 16
     /// A page whose main thread is stuck mustn't hold its host's fetch open.
     static let scriptTimeout: Duration = .seconds(3)
+    /// Background fetches (`fetchMissing`) running at once.
+    static let maxBackgroundFetches = 4
+    /// After a background fetch got nothing, the host isn't tried in the background again for this
+    /// long (saved, so a relaunch doesn't ask again). Page loads don't wait for it.
+    static let backgroundRetryInterval: TimeInterval = 24 * 60 * 60
+    /// A page's HTML is read this far at most, looking for its head.
+    nonisolated static let maxPageBytes = 256 * 1024
 
     /// One observable slot per host, so an icon arriving re-renders only the views showing that host.
     /// Not evicted: at most 96 px each, one per site visited this launch.
@@ -38,6 +48,35 @@ public final class FaviconStore {
     /// Earliest time each host may be fetched again; unset until the host's disk copy (if any) is checked.
     @ObservationIgnored private var nextFetch: [String: Date] = [:]
     @ObservationIgnored private var fetching: Set<String> = []
+    /// Hosts with an icon on disk, found or written this launch: no background fetch, and no
+    /// decoding until a view asks.
+    @ObservationIgnored private var onDisk: Set<String> = []
+    /// Hosts waiting for a background fetch, first asked first (from `backgroundNext` on), and how
+    /// many are running.
+    @ObservationIgnored private var backgroundQueue: [(key: String, url: URL)] = []
+    @ObservationIgnored private var backgroundNext = 0
+    @ObservationIgnored private var backgroundQueued: Set<String> = []
+    @ObservationIgnored private var backgroundRunning = 0
+    /// After a background fetch got nothing, when it may be tried in the background again
+    /// (`backgroundRetryInterval`), saved with `saveFailuresSoon`. A page load doesn't wait for it:
+    /// with the page's cookies, it may get what the background one couldn't.
+    @ObservationIgnored private var backgroundRetry: [String: Date] = [:]
+    @ObservationIgnored private var failuresSave: Task<Void, Never>?
+    @ObservationIgnored private var failuresChangedDuringSave = false
+    /// Counts `forgetSites` calls, with the sites the last one kept: a background fetch that ends
+    /// after its site was forgotten throws its icon away.
+    @ObservationIgnored private var forgetCount = 0
+    @ObservationIgnored private var keptSites: Set<String> = []
+    /// The pages' user agent, for background fetches to send too; saved, for those before any page
+    /// has loaded this launch, and looked up once (`backgroundUserAgent`) on a device with none.
+    @ObservationIgnored private var userAgent: String?
+    @ObservationIgnored private var userAgentLookup: Task<String?, Never>?
+    /// The folder made, the old one's icons moved in; what was saved there.
+    @ObservationIgnored private let ready: Task<Saved, Never>
+    @ObservationIgnored private var appliedSaved = false
+    /// For tests on `FixtureServer`: background fetches skip local hosts (a page another device opened
+    /// on its own network isn't this one's to probe, and on the iPhone it asks for local network access).
+    @ObservationIgnored var backgroundFetchesLocalHosts = false
 
     nonisolated private static let log = Logger(subsystem: "dev.baldyeagle.cormorant", category: "favicons")
     /// Reads every `<link>` whose rel mentions an icon. Runs in the client world, so the page's own
@@ -50,8 +89,23 @@ public final class FaviconStore {
         return { links, userAgent: navigator.userAgent };
         """
 
-    public init(directory: URL = .cachesDirectory.appending(path: "Favicons", directoryHint: .isDirectory)) {
+    /// The icons' folder unless told otherwise. Not backed up: they come back from the sites.
+    public static var defaultDirectory: URL {
+        .applicationSupportDirectory.appending(path: "Favicons", directoryHint: .isDirectory)
+    }
+
+    /// Where icons were kept before, which the system could empty at any time.
+    static var legacyDirectory: URL {
+        .cachesDirectory.appending(path: "Favicons", directoryHint: .isDirectory)
+    }
+
+    /// `directory` nil: `defaultDirectory`, with any icons left in `legacyDirectory` moved in. A
+    /// folder given (tests) takes icons from `movingFrom` only.
+    public init(directory: URL? = nil, movingFrom legacy: URL? = nil) {
+        let directory = directory ?? Self.defaultDirectory
+        let legacy = legacy ?? (directory == Self.defaultDirectory ? Self.legacyDirectory : nil)
         self.directory = directory
+        ready = Task { await Self.prepare(directory, movingFrom: legacy) }
         // Ephemeral with no cookies or cache: an icon fetch must not carry or set the user's session.
         // Only where that met a sign-in does the page itself fetch its own icon (`downloadThroughPage`).
         let configuration = URLSessionConfiguration.ephemeral
@@ -122,6 +176,7 @@ public final class FaviconStore {
             // Scoped so the web view is released before the downloads start.
             let page: PageInfo? = if let webView { await pageInfo(in: webView, key: key) } else { nil }
             guard let page else { return } // Script failed or the tab went away; the next load retries.
+            noteUserAgent(page.userAgent)
             // A page can declare dozens of dead links; at 10 s each, cap the attempts but keep the fallback.
             let ranked = FaviconSelector.best(from: page.candidates, pageURL: pageURL)
             let urls = ranked.dropLast().prefix(Self.maxDeclaredAttempts) + ranked.suffix(1)
@@ -150,24 +205,256 @@ public final class FaviconStore {
     }
 
     /// Drops every cached icon (memory and disk) except those for `urls`' sites, so the cache stops
-    /// recording where the user has been.
+    /// recording where the user has been. Background fetches for the others stop, and any that ends
+    /// after this keeps nothing.
     func forgetSites(except urls: [URL]) {
         let keep = Set(urls.compactMap(FaviconSelector.hostKey(for:)))
         for key in slots.keys where !keep.contains(key) { slots[key]?.image = nil }
         diskChecked = diskChecked.intersection(keep)
+        onDisk = onDisk.intersection(keep)
         nextFetch = nextFetch.filter { keep.contains($0.key) }
+        backgroundRetry = backgroundRetry.filter { keep.contains($0.key) }
+        saveFailuresSoon()
+        backgroundQueue = backgroundQueue[backgroundNext...].filter { keep.contains($0.key) }
+        backgroundNext = 0
+        backgroundQueued = backgroundQueued.intersection(keep)
+        forgetCount += 1
+        keptSites = keep
         let keepFiles = Set(keep.map { file(for: $0).lastPathComponent })
         let directory = directory
-        Task { await Self.deleteFiles(in: directory, except: keepFiles) }
+        let ready = ready
+        Task {
+            _ = await ready.value
+            await Self.deleteIcons(in: directory, except: keepFiles)
+        }
     }
 
+    /// Fetches the icon of each of `urls`' sites that has none here, without loading the page: for
+    /// tabs another device sent, and ones whose icon this device lost. The site's front page (never
+    /// the tab's own page: a GET can spend a one-time link) is read for its icon links, without
+    /// cookies, and the best is downloaded as after a page load. In the order given, a few at a time.
+    /// A site with an icon on disk isn't fetched (page loads refresh those); one that got nothing
+    /// isn't tried again in the background for `backgroundRetryInterval`; local hosts, by name or by
+    /// address, are skipped.
+    func fetchMissing(for urls: [URL]) {
+        let now = Date.now
+        for url in urls {
+            guard let key = FaviconSelector.hostKey(for: url), !backgroundQueued.contains(key), !onDisk.contains(key),
+                  slots[key]?.image == nil, !fetching.contains(key), (backgroundRetry[key] ?? .distantPast) <= now,
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""), let host = url.host()?.lowercased(),
+                  backgroundFetchesLocalHosts || !FaviconSelector.isLocal(host: host)
+            else { continue }
+            backgroundQueued.insert(key)
+            backgroundQueue.append((key, url))
+        }
+        startBackgroundFetches()
+    }
+
+    /// Whether a background fetch is waiting or running (for tests to wait on).
+    var isFetchingInBackground: Bool { backgroundNext < backgroundQueue.count || backgroundRunning > 0 }
+
+    /// Whether failed background fetches are waiting to be saved (for tests to wait on).
+    var isSavingFailures: Bool { failuresSave != nil }
+
     // MARK: Private
+
+    private func startBackgroundFetches() {
+        while backgroundRunning < Self.maxBackgroundFetches, backgroundNext < backgroundQueue.count {
+            let (key, url) = backgroundQueue[backgroundNext]
+            backgroundNext += 1
+            if backgroundNext == backgroundQueue.count {
+                backgroundQueue.removeAll()
+                backgroundNext = 0
+            }
+            backgroundRunning += 1
+            Task {
+                await fetchInBackground(key, from: url)
+                backgroundRunning -= 1
+                backgroundQueued.remove(key)
+                startBackgroundFetches()
+            }
+        }
+    }
+
+    private func fetchInBackground(_ key: String, from url: URL) async {
+        let forgets = forgetCount
+        applySaved(await ready.value)
+        if let retry = backgroundRetry[key], retry > .now { return }
+        let file = file(for: key)
+        guard slot(for: key).image == nil, !fetching.contains(key), let root = FaviconSelector.webOrigin(of: url),
+              let host = root.host()?.lowercased()
+        else { return }
+        // Found on disk: nothing to fetch, and nothing decoded until a view shows it.
+        if await Self.exists(file) {
+            onDisk.insert(key)
+            return
+        }
+        if !backgroundFetchesLocalHosts, await Self.resolvesToLocal(host) { return }
+        let request = Request(userAgent: await backgroundUserAgent(), pageHost: host)
+        // Its icon links if the front page is the site's own (a redirect elsewhere isn't followed);
+        // without them, just `/favicon.ico`, which many sites serve to anyone.
+        var pageURL = root
+        var candidates: [FaviconCandidate] = []
+        switch await Self.frontPage(root, site: key, session: session, request: request) {
+        case .page(let url, let links):
+            pageURL = url
+            candidates = links
+        case .none:
+            break
+        case .unreachable:
+            return // Offline, say: not the site's fault, so not held against it.
+        }
+        let ranked = FaviconSelector.best(from: candidates, pageURL: pageURL)
+        let urls = ranked.dropLast().prefix(Self.maxDeclaredAttempts) + ranked.suffix(1)
+        // A page load may have brought one meanwhile, or be fetching it now.
+        guard slot(for: key).image == nil, !fetching.contains(key) else { return }
+        let result = await Self.download(Array(urls), session: session, request: request, to: file)
+        if forgetCount != forgets, !keptSites.contains(key) {
+            // Its site was forgotten (history or archive cleared) while this ran.
+            await Self.delete(file)
+            return
+        }
+        if let image = result.image {
+            // Dated a refresh ago, so the first page load gets the page's own icon, with its cookies.
+            await Self.backdate(file, by: Self.refreshInterval)
+            onDisk.insert(key)
+            if slot(for: key).image == nil { store(image, for: key) }
+        } else {
+            Self.log.debug("No icon in the background for \(key, privacy: .private)")
+            backgroundRetry[key] = .now.addingTimeInterval(Self.backgroundRetryInterval)
+            saveFailuresSoon()
+        }
+    }
+
+    /// What was saved last launch, taken in once.
+    private func applySaved(_ saved: Saved) {
+        guard !appliedSaved else { return }
+        appliedSaved = true
+        if userAgent == nil { userAgent = saved.userAgent }
+        backgroundRetry.merge(saved.failures) { current, _ in current }
+    }
+
+    /// The pages' user agent; on a device that has loaded none yet, a blank web view's (the same,
+    /// with no page), so a background fetch doesn't announce the app.
+    private func backgroundUserAgent() async -> String? {
+        if let userAgent { return userAgent }
+        let lookup = userAgentLookup ?? Task {
+            try? await WKWebView(frame: .zero).evaluateJavaScript("navigator.userAgent") as? String
+        }
+        userAgentLookup = lookup
+        let agent = await lookup.value
+        noteUserAgent(agent)
+        return userAgent
+    }
+
+    /// Saves the hosts held back from background fetches, a moment after the last change.
+    private func saveFailuresSoon() {
+        guard failuresSave == nil else {
+            failuresChangedDuringSave = true
+            return
+        }
+        failuresChangedDuringSave = false
+        failuresSave = Task {
+            try? await Task.sleep(for: .seconds(1))
+            let now = Date.now
+            let pending = backgroundRetry.filter { $0.value > now }.mapValues(\.timeIntervalSinceReferenceDate)
+            if let data = try? JSONEncoder().encode(pending) { await Self.write(data, to: failuresFile) }
+            failuresSave = nil
+            // A change made while this waited or wrote may not be in it.
+            if failuresChangedDuringSave { saveFailuresSoon() }
+        }
+    }
+
+    private var failuresFile: URL { directory.appending(path: "background-failures.json", directoryHint: .notDirectory) }
+
+    private enum FrontPage {
+        case page(URL, [FaviconCandidate])
+        /// No HTML from the site itself: an error status, a redirect off the site, another type.
+        case none
+        /// No answer at all: offline, timed out, the connection lost.
+        case unreachable
+    }
+
+    /// The front page's icon links and where it ended up (redirects on `site` only). Read up to its
+    /// `</head>`, at most `maxPageBytes`.
+    @concurrent
+    nonisolated private static func frontPage(
+        _ url: URL, site: String, session: URLSession, request: Request
+    ) async -> FrontPage {
+        var urlRequest = URLRequest(url: url)
+        if let userAgent = request.userAgent { urlRequest.setValue(userAgent, forHTTPHeaderField: "User-Agent") }
+        urlRequest.setValue("text/html,application/xhtml+xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        let guardian = RedirectGuard(pageHost: request.pageHost, site: site)
+        do {
+            let (bytes, response) = try await session.bytes(for: urlRequest, delegate: guardian)
+            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  let finalURL = http.url,
+                  ["text/html", "application/xhtml+xml"].contains(http.mimeType?.lowercased() ?? "")
+            else { return .none }
+            var data = Data()
+            var checked = 0
+            let headEnd = [Data("</head".utf8), Data("</HEAD".utf8)]
+            for try await byte in bytes {
+                data.append(byte)
+                if data.count >= maxPageBytes { break }
+                // Every 4 KB, whether the head has ended (looking back a little, for a tag split across).
+                if data.count - checked >= 4096 {
+                    let recent = data[max(0, checked - 16)...]
+                    if headEnd.contains(where: { recent.range(of: $0) != nil }) { break }
+                    checked = data.count
+                }
+            }
+            let html = String(decoding: data, as: UTF8.self)
+            return .page(finalURL, FaviconSelector.links(inHTML: html, baseURL: finalURL))
+        } catch let error as URLError where Self.unreachableCodes.contains(error.code) {
+            return .unreachable
+        } catch {
+            log.debug("Front page fetch failed: \(error.localizedDescription, privacy: .public)")
+            return .none
+        }
+    }
+
+    nonisolated private static let unreachableCodes: Set<URLError.Code> = [
+        .notConnectedToInternet, .networkConnectionLost, .timedOut, .cancelled, .dataNotAllowed,
+        .internationalRoamingOff, .callIsActive, .cannotLoadFromNetwork,
+    ]
+
+    /// Whether `host` resolves to a local address (a VPN's or a home network's own name for a box
+    /// there), looked up off the cooperative pool since `getaddrinfo` blocks.
+    nonisolated private static func resolvesToLocal(_ host: String) async -> Bool {
+        if FaviconSelector.isLocal(host: host) { return true }
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                var hints = addrinfo()
+                hints.ai_socktype = SOCK_STREAM
+                var list: UnsafeMutablePointer<addrinfo>?
+                guard getaddrinfo(host, nil, &hints, &list) == 0 else {
+                    continuation.resume(returning: false)
+                    return
+                }
+                defer { freeaddrinfo(list) }
+                var local = false
+                var cursor = list
+                while let info = cursor?.pointee, !local {
+                    var name = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if getnameinfo(info.ai_addr, info.ai_addrlen, &name, socklen_t(name.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let address = String(decoding: name.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+                        // A link-local address comes with its interface ("fe80::1%en0").
+                        local = FaviconSelector.isLocal(host: String(address.split(separator: "%").first ?? ""))
+                    }
+                    cursor = info.ai_next
+                }
+                continuation.resume(returning: local)
+            }
+        }
+    }
 
     /// Loads the host's disk copy into memory (unless a fresher icon got there first) and returns
     /// its modification date, or nil when there's no usable copy.
     @discardableResult
     private func loadFromDisk(_ key: String) async -> Date? {
         diskChecked.insert(key)
+        _ = await ready.value
         guard let cached = await Self.readCached(file(for: key)) else { return nil }
         if slot(for: key).image == nil { store(cached.image, for: key) }
         if nextFetch[key] == nil { nextFetch[key] = cached.modified.addingTimeInterval(Self.refreshInterval) }
@@ -201,6 +488,16 @@ public final class FaviconStore {
             userAgent = result["userAgent"] as? String
         }
     }
+
+    /// Remembers the pages' user agent, saved for next launch when it changes.
+    private func noteUserAgent(_ agent: String?) {
+        guard let agent, !agent.isEmpty, agent != userAgent else { return }
+        userAgent = agent
+        let file = userAgentFile
+        Task { await Self.write(Data(agent.utf8), to: file) }
+    }
+
+    private var userAgentFile: URL { directory.appending(path: "user-agent.txt", directoryHint: .notDirectory) }
 
     /// The page's icon links and user agent, or nil if the script fails, takes longer than
     /// `scriptTimeout` (WebKit has no timeout of its own for a page stuck in a loop), or the page
@@ -322,12 +619,77 @@ public final class FaviconStore {
         let modified: Date
     }
 
+    /// Every icon in `directory` but those named in `keep` (other files, the user agent, stay).
     @concurrent
-    nonisolated private static func deleteFiles(in directory: URL, except keep: Set<String>) async {
+    nonisolated private static func deleteIcons(in directory: URL, except keep: Set<String>) async {
         let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
-        for file in files where !keep.contains(file.lastPathComponent) {
+        for file in files where file.pathExtension == "png" && !keep.contains(file.lastPathComponent) {
             try? FileManager.default.removeItem(at: file)
         }
+    }
+
+    /// Makes `directory` (kept out of backups) and moves into it any icon in `legacy` it doesn't
+    /// have, then removes `legacy`. Returns the saved user agent.
+    @concurrent
+    nonisolated private static func prepare(_ directory: URL, movingFrom legacy: URL?) async -> Saved {
+        let files = FileManager.default
+        do {
+            try files.createDirectory(at: directory, withIntermediateDirectories: true)
+            var folder = directory
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try folder.setResourceValues(values)
+        } catch {
+            log.error("Preparing the icon folder failed: \(error.localizedDescription, privacy: .public)")
+        }
+        if let legacy, legacy.standardizedFileURL != directory.standardizedFileURL,
+           let old = try? files.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) {
+            for file in old where file.pathExtension == "png" {
+                let destination = directory.appending(path: file.lastPathComponent, directoryHint: .notDirectory)
+                if files.fileExists(atPath: destination.path) {
+                    try? files.removeItem(at: file)
+                } else {
+                    try? files.moveItem(at: file, to: destination)
+                }
+            }
+            // Only the icons were ours to move; anything else keeps the folder.
+            if (try? files.contentsOfDirectory(atPath: legacy.path))?.isEmpty == true { try? files.removeItem(at: legacy) }
+        }
+        let agent = (try? Data(contentsOf: directory.appending(path: "user-agent.txt", directoryHint: .notDirectory)))
+            .map { String(decoding: $0, as: UTF8.self) }
+        let failures = (try? Data(contentsOf: directory.appending(path: "background-failures.json", directoryHint: .notDirectory)))
+            .flatMap { try? JSONDecoder().decode([String: Double].self, from: $0) } ?? [:]
+        return Saved(userAgent: agent?.isEmpty == false ? agent : nil,
+                     failures: failures.mapValues(Date.init(timeIntervalSinceReferenceDate:)))
+    }
+
+    /// What `prepare` found saved in the folder.
+    private struct Saved: Sendable {
+        let userAgent: String?
+        /// When each host held back from background fetches may be tried again.
+        let failures: [String: Date]
+    }
+
+    @concurrent
+    nonisolated private static func exists(_ file: URL) async -> Bool {
+        FileManager.default.fileExists(atPath: file.path)
+    }
+
+    @concurrent
+    nonisolated private static func delete(_ file: URL) async {
+        try? FileManager.default.removeItem(at: file)
+    }
+
+    /// Sets `file`'s modification date `interval` in the past.
+    @concurrent
+    nonisolated private static func backdate(_ file: URL, by interval: TimeInterval) async {
+        try? FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-interval)],
+                                               ofItemAtPath: file.path)
+    }
+
+    @concurrent
+    nonisolated private static func write(_ data: Data, to file: URL) async {
+        try? data.write(to: file, options: .atomic)
     }
 
     @concurrent
@@ -470,9 +832,12 @@ public final class FaviconStore {
     /// down to http: a page could otherwise launder either through a public icon URL.
     nonisolated private final class RedirectGuard: NSObject, URLSessionTaskDelegate, Sendable {
         let pageHost: String?
+        /// A host key (`FaviconSelector.hostKey`): redirects leave neither it nor its subdomains.
+        let site: String?
 
-        init(pageHost: String?) {
+        init(pageHost: String?, site: String? = nil) {
             self.pageHost = pageHost
+            self.site = site
         }
 
         // The completion-handler form: the async one crashes the Swift 6.4 compiler in an @objc thunk.
@@ -486,6 +851,14 @@ public final class FaviconStore {
         private func allows(_ url: URL?, from original: URL?) -> Bool {
             guard let url, let host = url.host()?.lowercased() else { return false }
             if host != pageHost, FaviconSelector.isLocal(host: host) { return false }
+            if let site, let key = FaviconSelector.hostKey(for: url) {
+                // Same scheme kind as the key ("http:" prefix or none), and its host or a subdomain.
+                let isHTTP = site.hasPrefix("http:")
+                let siteHost = isHTTP ? String(site.dropFirst(5)) : site
+                let keyHost = key.hasPrefix("http:") ? String(key.dropFirst(5)) : key
+                guard key.hasPrefix("http:") == isHTTP, keyHost == siteHost || keyHost.hasSuffix("." + siteHost)
+                else { return false }
+            }
             return original?.scheme?.lowercased() != "https" || url.scheme?.lowercased() == "https"
         }
     }

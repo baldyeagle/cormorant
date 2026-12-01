@@ -219,4 +219,85 @@ import Testing
         #expect(!FaviconSelector.sameOrigin(URL(string: "data:image/png;base64,AAAA")!, page))
         #expect(FaviconSelector.sameOrigin(URL(string: "http://127.0.0.1:8080/a")!, URL(string: "http://127.0.0.1:8080/")!))
     }
+
+    // MARK: Icon links in HTML
+
+    func links(_ html: String, base: String = "https://www.example.com/articles/1") -> [String] {
+        FaviconSelector.links(inHTML: html, baseURL: URL(string: base)!).map(\.url.absoluteString)
+    }
+
+    @Test func linksAreReadFromTheHeadWithAttributesInAnyQuoting() {
+        let found = FaviconSelector.links(inHTML: """
+            <!DOCTYPE html><HTML><HEAD>
+            <LINK REL="Shortcut Icon" HREF="/favicon.ico">
+            <link rel='apple-touch-icon' sizes='180x180' href='touch.png'>
+            <link href=/i32.png rel=icon sizes=32x32 type=image/png>
+            <link rel="stylesheet" href="/site.css">
+            <link rel="icon">
+            </HEAD><body></body></HTML>
+            """, baseURL: URL(string: "https://www.example.com/articles/1")!)
+        #expect(found == [
+            FaviconCandidate(url: URL(string: "https://www.example.com/favicon.ico")!, rel: "Shortcut Icon"),
+            FaviconCandidate(url: URL(string: "https://www.example.com/articles/touch.png")!, rel: "apple-touch-icon", sizes: "180x180"),
+            FaviconCandidate(url: URL(string: "https://www.example.com/i32.png")!, rel: "icon", sizes: "32x32", type: "image/png"),
+        ])
+    }
+
+    @Test func commentsScriptsStylesAndTheBodyAreSkipped() {
+        #expect(links("""
+            <head>
+            <!-- <link rel="icon" href="/commented.png"> -->
+            <script>document.write('<link rel="icon" href="/scripted.png">')</script>
+            <style>/* <link rel="icon" href="/styled.png"> */</style>
+            <link rel="icon" href="/real.png">
+            </head>
+            <body><link rel="icon" href="/body.png"></body>
+            """) == ["https://www.example.com/real.png"])
+        // No </head>: the body still ends it.
+        #expect(links(#"<link rel="icon" href="/a.png"><body><link rel="icon" href="/b.png">"#)
+            == ["https://www.example.com/a.png"])
+        // Closing tags in any case; a head end inside a script or comment doesn't end the head.
+        #expect(links("""
+            <SCRIPT>if (a) document.write('</head><body>')</script>
+            <!-- <body> -->
+            <link rel="icon" href="/a.png">
+            <Style>x</STYLE><link rel="icon" href="/b.png">
+            """) == ["https://www.example.com/a.png", "https://www.example.com/b.png"])
+        // An unclosed comment or script hides the rest.
+        #expect(links(#"<link rel="icon" href="/a.png"><!-- <link rel="icon" href="/b.png">"#)
+            == ["https://www.example.com/a.png"])
+    }
+
+    @Test func hrefsResolveAgainstTheFirstBaseAndHaveReferencesDecoded() {
+        #expect(links("""
+            <base href="https://cdn.example.com/static/">
+            <base href="https://other.example.org/">
+            <link rel="icon" href="icon.png?v=1&amp;size=32">
+            <link rel="icon" href="&#47;slash&#x2E;png">
+            <link rel="icon" href="  //example.com/protocol-relative.png  ">
+            """) == [
+                "https://cdn.example.com/static/icon.png?v=1&size=32",
+                "https://cdn.example.com/slash.png",
+                "https://example.com/protocol-relative.png",
+            ])
+    }
+
+    /// Unclosed tags must not make each "<link" scan to the end of the page (minutes at 256 KB).
+    @Test(.timeLimit(.minutes(1))) func hostileMarkupIsReadInLinearTime() {
+        let size = 256 * 1024
+        for unit in ["<link ", "<link rel=icon href=/a.png ", "<!--", "<script>", "<base "] {
+            let html = String(repeating: unit, count: size / unit.count)
+            _ = FaviconSelector.links(inHTML: html, baseURL: URL(string: "https://example.com/")!)
+        }
+    }
+
+    @Test func atMost32LinksAreRead() {
+        let html = (0..<40).map { #"<link rel="icon" href="/\#($0).png">"# }.joined()
+        #expect(links(html).count == 32)
+    }
+
+    @Test func theFirstOfARepeatedAttributeWins() {
+        #expect(FaviconSelector.attributes(in: #" rel="icon" href="/a.png" href="/b.png" data-x"#)
+            == ["rel": "icon", "href": "/a.png", "data-x": ""])
+    }
 }

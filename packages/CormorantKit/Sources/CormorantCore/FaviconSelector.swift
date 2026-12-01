@@ -165,7 +165,7 @@ public enum FaviconSelector {
     }
 
     /// `scheme://host[:port]/` of an http(s) URL.
-    private static func webOrigin(of url: URL) -> URL? {
+    public static func webOrigin(of url: URL) -> URL? {
         guard isWeb(url), var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         components.scheme = components.scheme?.lowercased()
         components.user = nil

@@ -304,6 +304,7 @@ final class LinkPreviewController: UIViewController, WKNavigationDelegate {
         webView.navigationDelegate = self
         webView.allowsLinkPreview = false
         webView.pageZoom = settings.pageZoom
+        webView.customUserAgent = TabSession.customUserAgent(for: settings.contentMode)
         layout.apply(to: webView)
         // Nothing plays from a preview. Resumed if it becomes a tab, where the usual rules apply.
         webView.setAllMediaPlaybackSuspended(true)

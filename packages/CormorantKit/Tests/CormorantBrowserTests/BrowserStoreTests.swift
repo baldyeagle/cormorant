@@ -23,6 +23,22 @@ struct BrowserStoreTests {
         withExtendedLifetime(server) {}
     }
 
+    /// Sites that check for Safari by its version (Google Meet) turn an embedded web view's bare
+    /// user agent away.
+    @Test func aTabsPageSeesSafarisUserAgent() async throws {
+        let server = try FixtureServer(html: "<!doctype html><title>Fixture page</title><p>Hello")
+        let (store, _, files) = try Self.makeStore()
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        let session = try await Self.open(server.url.appending(path: "page"), in: store)
+
+        let agent = try #require(try await session.webView.evaluateJavaScript("navigator.userAgent") as? String)
+        let system = ProcessInfo.processInfo.operatingSystemVersion
+        #expect(agent.hasSuffix(" (KHTML, like Gecko) Version/\(system.majorVersion).\(system.minorVersion)"
+            + (system.patchVersion > 0 ? ".\(system.patchVersion)" : "") + " Safari/605.1.15"), "\(agent)")
+        withExtendedLifetime(server) {}
+    }
+
     @Test func aPagesDialogsGoToTheTabsChromeAndItsAnswersBack() async throws {
         let server = try FixtureServer(html: "<!doctype html><title>Fixture page</title><p>Hello")
         let (store, platform, files) = try Self.makeStore()

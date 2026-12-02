@@ -102,6 +102,13 @@ struct SearchSheet: View {
             Task { selectAll() }
         }
         .onChange(of: text) { old, new in textDidChange(from: old, to: new) }
+        .onChange(of: query) {
+            // An open folder the text no longer finds closes, so it isn't left open unseen (as on the Mac).
+            if let openFolderID, !shown.pinItems.contains(where: { $0.id == openFolderID }),
+               !shown.liveFolders.contains(where: { $0.id == openFolderID }) {
+                self.openFolderID = nil
+            }
+        }
         .onChange(of: isTabSearch, initial: true) {
             Self.offerPaste(owner: pasteOwner, store: store, onDismiss: onDismiss)
         }
@@ -345,12 +352,16 @@ struct SearchSheet: View {
             if isTabSearch {
                 SectionHeader(title: shown.tabsHeader)
             }
-            if !shown.openTabs.isEmpty {
-                VStack(spacing: 0) { ForEach(shown.openTabs) { tabRow($0) } }
+            // What the open folder lists isn't listed again.
+            let inOpenFolder = AddressPanel.tabsInOpenFolder(openFolderID, shown: shown, in: store, liveFolders: liveFolders)
+            let openTabs = shown.openTabs.filter { !inOpenFolder.contains($0.id) }
+            let pullRequests = shown.pullRequests.filter { !isOpenLiveFolder($0.folder.id, in: shown) }
+            if !openTabs.isEmpty {
+                VStack(spacing: 0) { ForEach(openTabs) { tabRow($0) } }
             }
-            if !shown.pullRequests.isEmpty {
+            if !pullRequests.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(shown.pullRequests) { match in pullRequestRow(match.pullRequest, folder: match.folder) }
+                    ForEach(pullRequests) { match in pullRequestRow(match.pullRequest, folder: match.folder) }
                 }
                 .padding(.horizontal, -6)
             }
@@ -426,6 +437,10 @@ struct SearchSheet: View {
         }
     }
 
+    private func isOpenLiveFolder(_ folderID: UUID, in shown: Shown) -> Bool {
+        folderID == openFolderID && shown.liveFolders.contains { $0.id == folderID }
+    }
+
     private func pullRequestRow(_ pullRequest: GitHubPullRequest, folder: LiveFolder) -> some View {
         PullRequestRow(pullRequest: pullRequest, folder: folder,
                        onOpen: { openPullRequest(pullRequest, folder: folder) },
@@ -463,7 +478,7 @@ struct SearchSheet: View {
         let isActive = tab.id == store.state.activeTabID
         // Composing a new tab, the tab it was opened from offers its address for editing.
         let editsTab = isActive && store.isComposingNewTab && !inFolder
-        let checks = LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: tab.url)).map { ", \($0.label)" } ?? ""
+        let checks = liveFolders?.tabMark(forTabAt: tab.url).map { ", \($0.label)" } ?? ""
         return SuggestionRow(
             title: Text(title), subtitle: host,
             accessibilityLabel: editsTab ? "Edit address: \(title)" : title,

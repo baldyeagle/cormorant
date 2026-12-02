@@ -25,9 +25,11 @@ public enum AddressPanel {
         /// Search Tabs only: how many tabs, and how many match.
         public var tabsHeader = ""
         /// Composing a new tab, before anything is typed: the Space's pins and pinned folders, in the
-        /// switcher's order (tiles, then the pinned list).
+        /// switcher's order (tiles, then the pinned list). For typed text, the pinned folders whose
+        /// names it matches, and no pins (they're found as open tabs).
         public var pinItems: [SidebarItem] = []
-        /// With `pinItems`, after them: the Space's live folders that show here.
+        /// With `pinItems`, after them: the Space's live folders that show here (for typed text, those
+        /// whose names it matches).
         public var liveFolders: [LiveFolder] = []
         public var openTabs: [Tab] = []
         /// Typed text that matches pull requests in a live folder's rows, by title, repository, author
@@ -65,7 +67,8 @@ public enum AddressPanel {
     /// history and engine results. Open tabs are the active Space's, or with `tabsFromEverySpace`
     /// those of every Space but archived ones and Incognito (from Incognito, only its own).
     /// `liveFolders` (signed in, a folder's switch on) adds the active Space's live folders to a new
-    /// tab's pins and, for typed text, the pull requests it matches.
+    /// tab's pins and, for typed text, the pull requests it matches. Typed text also finds the active
+    /// Space's pinned and live folders by name.
     public static func shown(for query: String?, lookup: Lookup, in store: BrowserStore,
                              liveFolders: LiveFolders? = nil, tabsFromEverySpace: Bool = false) -> Shown {
         if store.isSearchingTabs {
@@ -91,9 +94,7 @@ public enum AddressPanel {
                 return Shown(openTabs: Array(candidates.prefix(rowLimit)), closed: Array(recentlyClosed.prefix(rowLimit)))
             }
             let pinItems = store.pinRow
-            let shownLiveFolders = liveFolders.map { service in
-                store.activeLiveFolders.filter { service.isEnabled($0) }
-            } ?? []
+            let shownLiveFolders = Self.shownLiveFolders(in: store, liveFolders)
             var shownElsewhere = Set(pinItems.flatMap(\.tabs).map(\.id))
             if !shownLiveFolders.isEmpty { shownElsewhere.formUnion(store.tabsShownAsLiveFolderRows()) }
             let openTabs = candidates.filter { !shownElsewhere.contains($0.id) }
@@ -122,8 +123,43 @@ public enum AddressPanel {
             .filter { match in
                 store.state.liveFolderTab(match.folder.id, item: match.pullRequest.id).map { !listed.contains($0.id) } ?? true
             } ?? []
-        return Shown(openTabs: suggestions.openTabs, pullRequests: Array(pullRequests.prefix(pullRequestLimit)),
+        // A new tab's panel finds the Space's folders by name: opening one lists what's in it, as before
+        // anything's typed. Not while editing a tab's address.
+        let findsFolders = store.isComposingNewTab || store.activeTab == nil
+        let folders = !findsFolders ? [] : store.pinRow.filter { item in
+            if case .folder(let folder, _) = item { matches(query, folderNamed: folder.name) } else { false }
+        }
+        let matchingLiveFolders = !findsFolders ? [] : Self.shownLiveFolders(in: store, liveFolders).filter { folder in
+            matches(query, folderNamed: folder.name) || folder.source.gitHubFilters != nil && matches(query, folderNamed: "GitHub")
+        }
+        return Shown(pinItems: folders, liveFolders: matchingLiveFolders,
+                     openTabs: suggestions.openTabs, pullRequests: Array(pullRequests.prefix(pullRequestLimit)),
                      pages: suggestions.pages, closed: suggestions.closed, searches: suggestions.searches)
+    }
+
+    /// The active Space's live folders that show (with `liveFolders`, their switch on).
+    private static func shownLiveFolders(in store: BrowserStore, _ liveFolders: LiveFolders?) -> [LiveFolder] {
+        liveFolders.map { service in store.activeLiveFolders.filter { service.isEnabled($0) } } ?? []
+    }
+
+    /// Every word of `query` starts a word of a folder's name, ignoring case: "pull", "req" and
+    /// "pull requests" all find Pull Requests; "e" doesn't.
+    public nonisolated static func matches(_ query: String, folderNamed name: String) -> Bool {
+        let words = query.lowercased().split(whereSeparator: \.isWhitespace)
+        let nameWords = name.lowercased().split { !$0.isLetter && !$0.isNumber }
+        return !words.isEmpty && words.allSatisfy { word in nameWords.contains { $0.hasPrefix(word) } }
+    }
+
+    /// The tabs the open folder (`openFolderID`, when it's listed in `shown`) shows as its own rows:
+    /// a pinned folder's tabs, or the tabs of a live folder's pull requests. Listed again as open tabs,
+    /// they'd be there twice.
+    public static func tabsInOpenFolder(_ openFolderID: UUID?, shown: Shown, in store: BrowserStore,
+                                        liveFolders: LiveFolders?) -> Set<UUID> {
+        guard let openFolderID else { return [] }
+        if let item = shown.pinItems.first(where: { $0.id == openFolderID }) { return Set(item.tabs.map(\.id)) }
+        guard let folder = shown.liveFolders.first(where: { $0.id == openFolderID }), let liveFolders,
+              liveFolders.isSignedIn else { return [] }
+        return Set(liveFolders.rows(folder).compactMap { store.state.liveFolderTab(folder.id, item: $0.id)?.id })
     }
 
     /// The pull requests `query` matches in every live folder that shows (its switch on), in each

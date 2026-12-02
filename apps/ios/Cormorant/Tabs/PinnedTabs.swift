@@ -224,7 +224,7 @@ struct PinnedRow: View {
         }
         .accessibilityLabel(tab.pinName)
         .accessibilityValue(tab.pinAccessibilityValue(
-            isActive: isActive, checks: LiveFolderWording.checksMark(liveFolderService.checks(forTabAt: tab.url))))
+            isActive: isActive, checks: liveFolderService.tabMark(forTabAt: tab.url)))
         .accessibilityHint("Opens this pinned tab")
         .accessibilityIdentifier("PinnedTab")
         .accessibilityActions {
@@ -352,7 +352,7 @@ struct PinGrid: View {
         .buttonStyle(.plain)
         .accessibilityLabel(tab.pinName)
         .accessibilityValue(tab.pinAccessibilityValue(
-            isActive: isActive, checks: LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: tab.url))))
+            isActive: isActive, checks: liveFolders?.tabMark(forTabAt: tab.url)))
         .accessibilityHint("Goes to this pinned tab")
         .accessibilityIdentifier("PinGridTab")
     }

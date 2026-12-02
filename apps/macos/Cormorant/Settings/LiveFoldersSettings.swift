@@ -363,7 +363,7 @@ private struct ShowsRows: View {
                 Text("Shows")
                 Spacer()
                 if status.lastSuccessAt != nil {
-                    Text(LiveFolderWording.total(liveFolders.rows(folder).count))
+                    Text(LiveFolderWording.total(liveFolders.rows(folder).count { !$0.isMerged }))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }

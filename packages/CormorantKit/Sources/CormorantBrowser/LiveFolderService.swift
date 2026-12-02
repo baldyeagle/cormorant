@@ -120,6 +120,9 @@ public final class LiveFolders {
     /// How the checks stand on the pull requests open tabs are on that no live folder holds, as of the
     /// last refresh that looked them up (`GitHubTabChecks`).
     public private(set) var tabChecks: [GitHubPullRequestReference: GitHubPullRequest.Checks] = [:]
+    /// Pull requests open tabs are on that a lookup found merged. A merge is for good, so these stay
+    /// (while a tab is on them) and aren't looked up again.
+    public private(set) var tabMerged: Set<GitHubPullRequestReference> = []
     /// Pull requests GitHub didn't answer for in an answer that worked (not found, or not shown to this
     /// account, single sign-on included): not asked about again until the sign-in changes or the app
     /// relaunches, so one can't keep a folder's answer marked as missing an organization's.
@@ -148,6 +151,9 @@ public final class LiveFolders {
 
     /// Below this many points left, refreshing waits for the allowance to reset.
     static let reserve = 500
+
+    /// How long a merged pull request stays in its folder, marked merged, before it leaves.
+    public static let mergedRowLifetime: TimeInterval = 60 * 60
 
     public init(store: BrowserStore, tokens: any GitHubTokenStore = KeychainGitHubTokenStore(),
                 transport: any HTTPTransport = URLSessionTransport(), cacheURL: URL? = LiveFolders.defaultCacheURL,
@@ -195,12 +201,41 @@ public final class LiveFolders {
         return shown
     }
 
-    /// The pull requests the folder shows: the last good list, less the hidden ones.
+    /// The pull requests the folder shows: the last good list, less the hidden ones and those merged
+    /// over `mergedRowLifetime` ago.
     public func rows(_ folder: LiveFolder) -> [GitHubPullRequest] {
         let now = now()
         return status(folder.id).pullRequests.filter { pullRequest in
-            !folder.hidden.contains { $0.id == pullRequest.id && Self.hides($0, pullRequest, now: now) }
+            Self.isRecent(pullRequest, now: now)
+                && !folder.hidden.contains { $0.id == pullRequest.id && Self.hides($0, pullRequest, now: now) }
         }
+    }
+
+    /// Open, or merged within `mergedRowLifetime`.
+    static func isRecent(_ pullRequest: GitHubPullRequest, now: Date) -> Bool {
+        pullRequest.mergedAt.map { now.timeIntervalSince($0) < mergedRowLifetime } ?? true
+    }
+
+    /// A refresh's rows: the open pull requests it found, and those merged a short while ago, whether
+    /// the search still found them (its index lags) or they left it and the folder held them before
+    /// (`before`) under a filter it still has (`filters`). A merged one keeps the place and look it had
+    /// while open.
+    static func rows(after results: GitHubPullRequestResults, before: [GitHubPullRequest],
+                     filters: Set<GitHubSearch.Filter>, now: Date) -> [GitHubPullRequest] {
+        let beforeByID = Dictionary(before.map { ($0.id, $0) }) { first, _ in first }
+        var rows = results.pullRequests.map { found in
+            guard let mergedAt = found.mergedAt, var held = beforeByID[found.id] else { return found }
+            held.mergedAt = mergedAt
+            return held
+        }
+        let found = Set(rows.map(\.id))
+        for var held in before where !found.contains(held.id) && !held.matched.isDisjoint(with: filters) {
+            // Once merged, always merged: a later answer that doesn't say so (unread) changes nothing.
+            guard let mergedAt = results.mergedAt[held.id] ?? held.mergedAt else { continue }
+            held.mergedAt = mergedAt
+            rows.append(held)
+        }
+        return rows.filter { isRecent($0, now: now) }.sorted { ($0.updatedAt, $0.id) > ($1.updatedAt, $1.id) }
     }
 
     /// The folder's hidden pull requests that are still hidden, each with what it last looked like
@@ -225,8 +260,28 @@ public final class LiveFolders {
         guard GitHubPullRequestReference(url: url) != nil, isSignedIn else { return nil }
         let folders = store.state.liveFolders.filter(isEnabled)
         guard folders.contains(where: { !isOld($0.id, at: date) && status($0.id).lastSuccessAt != nil }) else { return nil }
-        return GitHubTabChecks.checks(for: url, pullRequests: folders.flatMap { status($0.id).pullRequests },
+        // A merged row's checks are from before it merged: its tab's are looked up instead.
+        return GitHubTabChecks.checks(for: url, pullRequests: folders.flatMap { status($0.id).pullRequests.filter { !$0.isMerged } },
                                       lookedUp: tabChecks)
+    }
+
+    /// The mark on the favicon of a tab on `url`: purple once its pull request has merged (a merged
+    /// row, or a lookup that found it so), else how its checks stand (`checks(forTabAt:at:)`).
+    public func tabMark(forTabAt url: URL?, at date: Date? = nil) -> LiveFolderWording.ChecksMark? {
+        isMerged(url, at: date) ? .merged : LiveFolderWording.checksMark(checks(forTabAt: url, at: date))
+    }
+
+    /// Under the same conditions as checks (signed in, a folder refreshed in the last 15 minutes): the
+    /// pull request `url` is on merged, as a folder's row or a lookup found.
+    private func isMerged(_ url: URL?, at date: Date?) -> Bool {
+        guard let reference = GitHubPullRequestReference(url: url), isSignedIn else { return false }
+        let folders = store.state.liveFolders.filter(isEnabled)
+        guard folders.contains(where: { !isOld($0.id, at: date) && status($0.id).lastSuccessAt != nil }) else { return false }
+        // A merge is for good: a merged row says so past its hour too, until a refresh drops it.
+        if folders.contains(where: { self.status($0.id).pullRequests.contains { $0.isMerged && $0.reference == reference } }) {
+            return true
+        }
+        return tabMerged.contains(reference)
     }
 
     /// The pull requests the folder's refresh looks up for tabs (`GitHubTabChecks.lookups`); nil for
@@ -234,13 +289,14 @@ public final class LiveFolders {
     func tabLookups(carriedBy folderID: UUID) -> [GitHubPullRequestReference]? {
         let folders = store.state.liveFolders.filter(isEnabled)
         guard folders.first?.id == folderID else { return nil }
-        let known = Set(folders.flatMap { status($0.id).pullRequests.compactMap(\.reference) })
-        return GitHubTabChecks.lookups(tabs: store.state.tabs, known: known.union(unanswerable))
+        let known = Set(folders.flatMap { status($0.id).pullRequests.filter { !$0.isMerged }.compactMap(\.reference) })
+        return GitHubTabChecks.lookups(tabs: store.state.tabs, known: known.union(unanswerable).union(tabMerged))
     }
 
     /// Forgets what tabs' lookups found: the sign-in went or changed.
     private func forgetTabChecks() {
         tabChecks = [:]
+        tabMerged = []
         unanswerable = []
     }
 
@@ -394,8 +450,17 @@ public final class LiveFolders {
         let lookups = tabLookups(carriedBy: folderID)
         var answer: GitHubPullRequestResults?
         do {
-            answer = try await client.pullRequests(for: filters, alsoCounting: counting, checking: lookups ?? [],
-                                                   token: token.accessToken)
+            // What it held last time is followed by ID, so one that's merged since is known to have.
+            let following = status.pullRequests.map(\.id)
+            do {
+                answer = try await client.pullRequests(for: filters, alsoCounting: counting, checking: lookups ?? [],
+                                                       following: following, token: token.accessToken)
+            } catch GitHubError.responseChanged where !following.isEmpty {
+                // Should GitHub refuse the followed IDs whole, it costs them, not the folder (which would
+                // follow the same IDs, and fail the same way, every time).
+                answer = try await client.pullRequests(for: filters, alsoCounting: counting, checking: lookups ?? [],
+                                                       token: token.accessToken)
+            }
         } catch let error as GitHubError {
             status.problem = LiveFolderProblem(error)
             if case .rateLimited(let resetAt) = error {
@@ -417,7 +482,8 @@ public final class LiveFolders {
         let rowsBefore = store.state.liveFolders.filter(isEnabled).flatMap { self.status($0.id).pullRequests }
         if let results = answer {
             if let login = results.login { self.login = login }
-            status.pullRequests = results.pullRequests
+            status.pullRequests = Self.rows(after: results, before: status.pullRequests,
+                                            filters: Set(filters.searches.map(\.filter)), now: self.now())
             status.counts = results.counts
             status.lastSuccessAt = self.now()
             status.problem = nil
@@ -435,15 +501,19 @@ public final class LiveFolders {
             // Only an answer that holds everything the filters match can say a hidden pull request is gone.
             let complete = !filters.searches.isEmpty && status.incomplete.isEmpty && results.skipped == 0
                 && !results.hidesSingleSignOnOrganizations
-            pruneHidden(folderID, found: results.pullRequests, complete: complete)
+            pruneHidden(folderID, found: status.pullRequests, complete: complete)
         }
         statuses[folderID] = status
         if let results = answer, let lookups {
             unanswerable.formUnion(Set(lookups).subtracting(results.lookedUp))
             tabChecks = GitHubTabChecks.afterRefresh(
                 asked: lookups, checks: results.checks, rowsBefore: rowsBefore,
+                // Merged rows count as held: their checks from before aren't carried to their tabs, which
+                // are looked up next time (`tabLookups`).
                 rowsNow: store.state.liveFolders.filter(isEnabled).flatMap { self.status($0.id).pullRequests },
                 tabs: store.state.tabs)
+            let open = Set(store.state.tabs.filter { !$0.isIncognito }.compactMap { GitHubPullRequestReference(url: $0.url) })
+            tabMerged = tabMerged.union(results.merged.intersection(lookups)).intersection(open)
         }
         saveCache()
         restartTimer()
@@ -475,7 +545,7 @@ public final class LiveFolders {
         let shown = onScreen.keys.filter { id in store.state.liveFolder(id).map(isEnabled) ?? false }
         guard isAppActive, !shown.isEmpty else { return }
         let checksRunning = shown.contains { id in
-            status(id).pullRequests.contains { $0.checks == .pending || $0.checks == .expected }
+            status(id).pullRequests.contains { !$0.isMerged && ($0.checks == .pending || $0.checks == .expected) }
         }
         let interval = policy.interval(checksRunning)
         timer = Task { [weak self] in
@@ -514,6 +584,7 @@ public final class LiveFolders {
         var installations: [GitHubOwner]
         var statuses: [UUID: LiveFolderStatus]
         var tabChecks: [GitHubPullRequestReference: GitHubPullRequest.Checks]?
+        var tabMerged: Set<GitHubPullRequestReference>?
     }
 
     private func loadCache() {
@@ -523,13 +594,14 @@ public final class LiveFolders {
         installations = cache.installations
         statuses = cache.statuses
         tabChecks = cache.tabChecks ?? [:]
+        tabMerged = cache.tabMerged ?? []
     }
 
     private func saveCache() {
         guard let cacheURL else { return }
         let liveIDs = Set(store.state.liveFolders.map(\.id))
         let cache = Cache(login: login, installations: installations, statuses: statuses.filter { liveIDs.contains($0.key) },
-                          tabChecks: tabChecks)
+                          tabChecks: tabChecks, tabMerged: tabMerged)
         guard let data = try? JSONEncoder().encode(cache) else { return }
         let previous = cacheWrite
         cacheWrite = Task.detached(priority: .utility) {

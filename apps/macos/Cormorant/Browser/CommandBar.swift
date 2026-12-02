@@ -90,7 +90,11 @@ struct CommandBar: View {
         .onAppear(perform: start)
         .onChange(of: store.addressFocusRequest) { fieldFocused = true }
         .onChange(of: text) { old, new in textDidChange(from: old, to: new) }
-        .onChange(of: query) { selectedIndex = firstSelection }
+        .onChange(of: query) {
+            selectedIndex = firstSelection
+            // An open folder the text no longer finds closes, so it isn't left on screen unseen.
+            if let openFolderID, !sections.flatMap(\.rows).contains(where: { $0.folderID == openFolderID }) { self.openFolderID = nil }
+        }
         .task { completionHosts = await store.browsingHistory?.completionHosts(profile: store.activeProfileID) ?? [] }
         .task(id: query) { await lookUp() }
         // An open live folder counts as on screen, so an old list refreshes while it's open here.
@@ -130,7 +134,7 @@ struct CommandBar: View {
                     selectedIndex = max(selectedIndex - 1, firstSelection)
                     return .handled
                 }
-                // Only with nothing typed, where there's no caret to move: folders show only then.
+                // Only with nothing typed, where there's no caret to move; typed, ↩ or a click opens one.
                 .onKeyPress(.rightArrow) {
                     guard query == nil, rows.indices.contains(selectedIndex), let folderID = rows[selectedIndex].folderID,
                           openFolderID != folderID else { return .ignored }
@@ -260,7 +264,15 @@ struct CommandBar: View {
         }
         let shown = AddressPanel.shown(for: query, lookup: lookup, in: store, liveFolders: liveFolders, tabsFromEverySpace: true)
         var top: [Row] = []
-        var tabs = pinRows(shown) + shown.openTabs.map(Row.tab)
+        // Typed, the folders it finds have their own section; untyped, they follow the pins.
+        let folders = query == nil ? [] : pinRows(shown)
+        // What an open folder lists isn't listed again under Tabs or Pull Requests.
+        let inOpenFolder = Set(folders.filter(\.isInFolder).map(\.id))
+        let tabsInOpenFolder = AddressPanel.tabsInOpenFolder(openFolderID, shown: shown, in: store, liveFolders: liveFolders)
+        var tabs = (query == nil ? pinRows(shown) : [])
+            + shown.openTabs.filter { !tabsInOpenFolder.contains($0.id) }.map(Row.tab)
+        let pullRequests = shown.pullRequests.map { Row.pullRequest($0.pullRequest, $0.folder, inFolder: false) }
+            .filter { !inOpenFolder.contains($0.id) }
         var searches = shown.searches
         // What the text itself does comes first, so ↩ always does it.
         switch query == nil ? nil : AddressResolver.resolve(text, engine: store.settings.searchEngine) {
@@ -282,8 +294,9 @@ struct CommandBar: View {
         }
         return [
             Section(title: nil, rows: top),
+            Section(title: "Folders", rows: folders),
             Section(title: "Tabs", rows: tabs),
-            Section(title: "Pull Requests", rows: shown.pullRequests.map { .pullRequest($0.pullRequest, $0.folder, inFolder: false) }),
+            Section(title: "Pull Requests", rows: pullRequests),
             Section(title: "History", rows: shown.pages.map(Row.page)),
             Section(title: "Recently closed", rows: shown.closed.map(Row.closed)),
             Section(title: "Search", rows: searches.map(Row.search)),
@@ -366,8 +379,8 @@ struct CommandBar: View {
             }
             .animation(.snappy(duration: 0.2), value: openFolderID)
         case .pullRequest(let pullRequest, _, _):
-            (pullRequest.isDraft ? Octicon.draft : Octicon.pullRequest).image(size: 14)
-                .foregroundStyle(pullRequest.isDraft ? GitHubColor.draft : GitHubColor.open)
+            GitHubColor.kind(pullRequest).octicon.image(size: 14)
+                .foregroundStyle(GitHubColor.kind(pullRequest).color)
         case .liveFolderNote(_, _, let signIn):
             Image(systemName: signIn ? "person.crop.circle.badge.plus" : "info.circle").foregroundStyle(.secondary)
         case .page: Image(systemName: "clock").foregroundStyle(.secondary)

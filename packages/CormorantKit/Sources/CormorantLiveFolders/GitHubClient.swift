@@ -19,6 +19,11 @@ import Foundation
 // What comes back is read leniently: a pull request that can't be read is skipped, not the folder, and
 // a search that fails costs its own filter's pull requests, not the others'. Only an answer with none of
 // it readable is an error (`GitHubError.responseChanged`), and the caller keeps showing what it had.
+// Search's index runs minutes behind: a pull request merged or closed just now can still be found by
+// `is:open`, so each says its own `state`: a closed one is left out (not skipped), a merged one comes
+// back with `mergedAt`. And the pull requests the folder held last time (`following`, by ID) are asked
+// after in the same request (`known`), so one that has left the search because it merged is known to
+// have merged, and its folder can show it so a while.
 
 public struct GitHubClient: Sendable {
     public static let endpoint = URL(string: "https://api.github.com/graphql")!
@@ -41,19 +46,24 @@ public struct GitHubClient: Sendable {
     /// `alsoCounting` too (filters that are off, for Settings); and how the checks stand on the pull
     /// requests in `checking` (open tabs'), in the same request. Throws `GitHubError`, or `CancellationError`.
     public func pullRequests(for filters: GitHubPullRequestFilters, alsoCounting: [GitHubSearch.Filter] = [],
-                             checking: [GitHubPullRequestReference] = [],
+                             checking: [GitHubPullRequestReference] = [], following: [String] = [],
                              token: String) async throws -> GitHubPullRequestResults {
         let planned = Self.plan(filters, alsoCounting: alsoCounting)
         // Lookups only ride along: never a request of their own.
         if planned.isEmpty { return GitHubPullRequestResults() }
         let lookups = Self.lookups(checking)
-        let request = Self.request(for: planned, lookups: lookups, token: token)
+        var seen = Set<String>()
+        let following = Array(following.filter { seen.insert($0).inserted }.prefix(Self.followLimit))
+        let request = Self.request(for: planned, lookups: lookups, following: following, token: token)
         let (data, response) = try await send(request, with: transport, unreachable: GitHubError.offline)
         guard let http = response as? HTTPURLResponse else { throw GitHubError.responseChanged("Not an HTTP response") }
         let now = now()
         try Self.checkStatus(http, now: now)
         return try Self.results(from: data, planned: planned, lookups: lookups, response: http, now: now)
     }
+
+    /// GitHub's most for `nodes(ids:)`.
+    static let followLimit = 100
 
     /// Each pull request once, at most `GitHubTabChecks.limit` of them, whoever asks.
     static func lookups(_ references: [GitHubPullRequestReference]) -> [GitHubPullRequestReference] {
@@ -139,7 +149,8 @@ public struct GitHubClient: Sendable {
         return planned
     }
 
-    static func request(for planned: [Planned], lookups: [GitHubPullRequestReference] = [], token: String) -> URLRequest {
+    static func request(for planned: [Planned], lookups: [GitHubPullRequestReference] = [], following: [String] = [],
+                        token: String) -> URLRequest {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -153,16 +164,19 @@ public struct GitHubClient: Sendable {
             variables["n\(index)"] = lookup.name
             variables["p\(index)"] = lookup.number
         }
-        let body: [String: Any] = ["query": query(for: planned.map(\.use), lookups: lookups.count), "variables": variables]
+        if !following.isEmpty { variables["ids"] = following }
+        let body: [String: Any] = ["query": query(for: planned.map(\.use), lookups: lookups.count, following: !following.isEmpty),
+                                   "variables": variables]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return request
     }
 
     /// The GraphQL document: the queries (and the looked-up pull requests' owners, names and numbers)
     /// go in as variables, so nothing in them needs escaping.
-    static func query(for uses: [Use], lookups: Int = 0) -> String {
+    static func query(for uses: [Use], lookups: Int = 0, following: Bool = false) -> String {
         let parameters = (uses.indices.map { "$q\($0): String!" }
-            + (0..<lookups).map { "$o\($0): String!, $n\($0): String!, $p\($0): Int!" }).joined(separator: ", ")
+            + (0..<lookups).map { "$o\($0): String!, $n\($0): String!, $p\($0): Int!" }
+            + (following ? ["$ids: [ID!]!"] : [])).joined(separator: ", ")
         let searches = uses.enumerated().map { index, use in
             let fields = switch use {
             case .shown: "first: \(pageSize)) { issueCount nodes { __typename ...PR } }"
@@ -171,8 +185,8 @@ public struct GitHubClient: Sendable {
             }
             return "  s\(index): search(type: ISSUE, query: $q\(index), \(fields)"
         } + (0..<lookups).map { index in
-            "  c\(index): repository(owner: $o\(index), name: $n\(index)) { pullRequest(number: $p\(index)) { statusCheckRollup { state } } }"
-        }
+            "  c\(index): repository(owner: $o\(index), name: $n\(index)) { pullRequest(number: $p\(index)) { state statusCheckRollup { state } } }"
+        } + (following ? ["  known: nodes(ids: $ids) { ... on PullRequest { id state mergedAt } }"] : [])
         return """
         query(\(parameters)) {
           viewer { login }
@@ -180,7 +194,7 @@ public struct GitHubClient: Sendable {
         \(searches.joined(separator: "\n"))
         }
         fragment PR on PullRequest {
-          id number title url isDraft updatedAt reviewDecision headRefOid
+          id number title url state mergedAt isDraft updatedAt reviewDecision headRefOid
           repository { nameWithOwner }
           author { __typename login }
           statusCheckRollup { state }
@@ -278,7 +292,7 @@ public struct GitHubClient: Sendable {
             if connection.issueCount > connection.nodes.count { results.truncated.insert(search.filter) }
             for node in connection.nodes {
                 guard var pullRequest = node.pullRequest else {
-                    results.skipped += 1
+                    if !node.isNoLongerOpen { results.skipped += 1 }
                     continue
                 }
                 if let existing = byID[pullRequest.id] {
@@ -294,6 +308,11 @@ public struct GitHubClient: Sendable {
             guard let lookup = envelope.data?.lookups[index] else { continue }
             results.lookedUp.insert(reference)
             results.checks[reference] = lookup.checks
+            if lookup.isMerged { results.merged.insert(reference) }
+        }
+        for known in envelope.data?.known ?? [] {
+            guard let known, known.state == "MERGED", let mergedAt = known.mergedAt else { continue }
+            results.mergedAt[known.id] = mergedAt
         }
         results.pullRequests = order.compactMap { byID[$0] }
             .map { pullRequest in
@@ -333,6 +352,14 @@ private struct ResponseData: Decodable {
     var searches: [Int: Connection] = [:]
     /// By lookup index: only those GitHub found.
     var lookups: [Int: Lookup] = [:]
+    /// The followed pull requests, in the order asked; nil for one gone (or not a pull request).
+    var known: [Known?]?
+
+    struct Known: Decodable {
+        var id: String
+        var state: String?
+        var mergedAt: Date?
+    }
 
     private struct Key: CodingKey {
         var stringValue: String
@@ -345,6 +372,7 @@ private struct ResponseData: Decodable {
         let container = try decoder.container(keyedBy: Key.self)
         viewer = try? container.decodeIfPresent(Viewer.self, forKey: Key(stringValue: "viewer"))
         rateLimit = try? container.decodeIfPresent(RateLimit.self, forKey: Key(stringValue: "rateLimit"))
+        known = (try? container.decodeIfPresent([Lenient<Known>].self, forKey: Key(stringValue: "known")))?.map(\.value)
         for key in container.allKeys where key.stringValue.hasPrefix("s") {
             guard let index = Int(key.stringValue.dropFirst()),
                   let connection = try? container.decodeIfPresent(Connection.self, forKey: key) else { continue }
@@ -358,18 +386,29 @@ private struct ResponseData: Decodable {
     }
 }
 
+/// A value that's nil, not an error, when it can't be read: one odd entry costs only itself.
+private struct Lenient<Value: Decodable>: Decodable {
+    var value: Value?
+    init(from decoder: any Decoder) throws { value = try? Value(from: decoder) }
+}
+
 /// One looked-up pull request: found (its repository and the pull request both there, which the token
 /// can read), with its checks; nil checks when it has none, or a state this build doesn't know.
 private struct Lookup: Decodable {
     var checks: GitHubPullRequest.Checks?
+    var isMerged: Bool
 
     private struct Repository: Decodable { var pullRequest: PullRequest }
-    private struct PullRequest: Decodable { var statusCheckRollup: Rollup? }
+    private struct PullRequest: Decodable {
+        var state: String?
+        var statusCheckRollup: Rollup?
+    }
     private struct Rollup: Decodable { var state: String? }
 
     init(from decoder: any Decoder) throws {
         let repository = try Repository(from: decoder)
         checks = repository.pullRequest.statusCheckRollup?.state.flatMap(GitHubPullRequest.Checks.init(rawValue:))
+        isMerged = repository.pullRequest.state == "MERGED"
     }
 }
 
@@ -387,11 +426,14 @@ private struct Connection: Decodable {
     }
 }
 
-/// One search result: a pull request when it reads as one, else nil (and skipped); and its ID, which
-/// is all a search that only marks pull requests asks for.
+/// One search result: a pull request when it reads as one and is open, else nil (skipped, unless it
+/// was merged or closed since search last indexed it); and its ID, which is all a search that only
+/// marks pull requests asks for.
 private struct Node: Decodable {
     var pullRequest: GitHubPullRequest?
     var id: String?
+    /// Merged or closed, though the search still found it as open.
+    var isNoLongerOpen = false
 
     private struct ID: Decodable { var id: String }
 
@@ -412,6 +454,9 @@ private struct Node: Decodable {
         var number: Int
         var title: String
         var url: URL
+        /// OPEN, MERGED or CLOSED; nil (an answer without it) reads as open.
+        var state: String?
+        var mergedAt: Date?
         var isDraft: Bool?
         var updatedAt: Date
         var reviewDecision: String?
@@ -431,6 +476,13 @@ private struct Node: Decodable {
             pullRequest = nil
             return
         }
+        // Merged or closed since search last indexed it: a merged one is kept, as merged.
+        let mergedAt = raw.state == "MERGED" ? raw.mergedAt : nil
+        if let state = raw.state, state != "OPEN", mergedAt == nil {
+            pullRequest = nil
+            isNoLongerOpen = true
+            return
+        }
         pullRequest = GitHubPullRequest(
             id: raw.id, number: raw.number, title: raw.title, url: raw.url,
             repository: raw.repository.nameWithOwner, author: raw.author?.login,
@@ -441,7 +493,8 @@ private struct Node: Decodable {
                 raw.stackEntry.flatMap { GitHubStack(position: $0.position, size: stack.size) }
             },
             headCommit: raw.headRefOid,
-            lastReviewAt: raw.reviews?.nodes?.last??.submittedAt
+            lastReviewAt: raw.reviews?.nodes?.last??.submittedAt,
+            mergedAt: mergedAt
         )
     }
 }

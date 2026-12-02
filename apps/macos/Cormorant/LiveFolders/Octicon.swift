@@ -1,5 +1,6 @@
 import AppKit
 import CormorantBrowser
+import CormorantLiveFolders
 import SwiftUI
 
 /// GitHub's octicons, from the approved mockup: template vectors in the asset catalog, drawn in
@@ -7,6 +8,7 @@ import SwiftUI
 enum Octicon: String {
     case pullRequest = "OcticonPullRequest"
     case draft = "OcticonDraft"
+    case merged = "OcticonMerged"
     case markGitHub = "OcticonMarkGitHub"
     case check = "OcticonCheck"
     case x = "OcticonX"
@@ -33,6 +35,12 @@ enum GitHubColor {
     static let failed = adaptive(light: 0xD1242F, dark: 0xF85149)
     static let running = adaptive(light: 0x9A6700, dark: 0xD29922)
     static let draft = adaptive(light: 0x59636E, dark: 0x8B949E)
+    static let merged = adaptive(light: 0x8250DF, dark: 0xA371F7)
+
+    /// A pull request's own octicon and color: merged, draft or open.
+    static func kind(_ pullRequest: GitHubPullRequest) -> (octicon: Octicon, color: Color) {
+        pullRequest.isMerged ? (.merged, merged) : pullRequest.isDraft ? (.draft, draft) : (.pullRequest, open)
+    }
 
     private static func adaptive(light: Int, dark: Int) -> Color {
         Color(nsColor: NSColor(name: nil) { appearance in
@@ -67,6 +75,7 @@ extension LiveFolderWording.ChecksMark {
         case .passed: .check
         case .running: .dot
         case .failed: .x
+        case .merged: .merged
         }
     }
 
@@ -75,6 +84,7 @@ extension LiveFolderWording.ChecksMark {
         case .passed: GitHubColor.passed
         case .running: GitHubColor.running
         case .failed: GitHubColor.failed
+        case .merged: GitHubColor.merged
         }
     }
 }

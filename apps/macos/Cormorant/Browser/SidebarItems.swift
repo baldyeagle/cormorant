@@ -76,7 +76,7 @@ private struct Tile: View {
             .help(tab.pinName)
             .accessibilityElement()
             .accessibilityLabel(tab.pinName)
-            .accessibilityValue(LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url))?.label ?? "")
+            .accessibilityValue(liveFolders.tabMark(forTabAt: tab.url)?.label ?? "")
             .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
             .popover(isPresented: context.editor.binding(renaming: tab.id), arrowEdge: .bottom) {
                 NameField(name: tab.pinName) { store.rename(tab.id, to: $0) } done: { context.editor.renaming = nil }

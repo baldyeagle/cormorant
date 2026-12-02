@@ -14,6 +14,7 @@ import UIKit
 extension Color {
     static let pullRequestOpen = Color(light: 0x1A7F37, dark: 0x3FB950)
     static let pullRequestDraft = Color(light: 0x59636E, dark: 0x8B949E)
+    static let pullRequestMerged = Color(light: 0x8250DF, dark: 0xA371F7)
     static let checksPassed = Color(light: 0x1A7F37, dark: 0x3FB950)
     static let checksRunning = Color(light: 0x9A6700, dark: 0xD29922)
     static let checksFailed = Color(light: 0xD1242F, dark: 0xF85149)
@@ -51,6 +52,7 @@ extension LiveFolderWording.ChecksMark {
         case .passed: .octiconCheck
         case .running: .octiconDot
         case .failed: .octiconX
+        case .merged: .octiconMerged
         }
     }
 
@@ -59,6 +61,7 @@ extension LiveFolderWording.ChecksMark {
         case .passed: .checksPassed
         case .running: .checksRunning
         case .failed: .checksFailed
+        case .merged: .pullRequestMerged
         }
     }
 }
@@ -369,14 +372,16 @@ struct PullRequestRow: View {
     var body: some View {
         Button(action: onOpen) {
             HStack(alignment: .top, spacing: 12) {
-                OcticonMark(image: pullRequest.isDraft ? .octiconPullRequestDraft : .octiconPullRequest, size: 17,
-                            color: pullRequest.isDraft ? .pullRequestDraft : .pullRequestOpen,
+                OcticonMark(image: pullRequest.isMerged ? .octiconMerged
+                                : pullRequest.isDraft ? .octiconPullRequestDraft : .octiconPullRequest, size: 17,
+                            color: pullRequest.isMerged ? .pullRequestMerged
+                                : pullRequest.isDraft ? .pullRequestDraft : .pullRequestOpen,
                             label: LiveFolderWording.kindLabel(pullRequest))
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: pullRequest.title)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(pullRequest.isDraft ? .secondary : .primary)
+                        .foregroundStyle(pullRequest.isDraft || pullRequest.isMerged ? .secondary : .primary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     HStack(spacing: 8) {
@@ -407,6 +412,19 @@ struct PullRequestRow: View {
 
     @ViewBuilder
     private var marks: some View {
+        // Merged: only that, its checks and review being over.
+        if pullRequest.isMerged {
+            Text(LiveFolderWording.merged)
+                .foregroundStyle(Color.pullRequestMerged)
+                .fixedSize()
+                .accessibilityHidden(true)
+        } else {
+            openMarks
+        }
+    }
+
+    @ViewBuilder
+    private var openMarks: some View {
         if let stack = pullRequest.stack {
             HStack(spacing: 3) {
                 OcticonMark(image: .octiconStack, size: 12, label: "Stack")

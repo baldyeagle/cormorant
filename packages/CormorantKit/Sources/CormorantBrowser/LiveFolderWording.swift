@@ -152,6 +152,14 @@ public nonisolated enum LiveFolderWording {
         return "\(updated(status.lastSuccessAt, now: now)). \(why)"
     }
 
+    /// What an open folder with no rows says: still asking, none open, or why it couldn't ask.
+    @MainActor
+    public static func emptyNote(_ status: LiveFolderStatus, isRefreshing: Bool) -> String {
+        if status.lastSuccessAt != nil { return "No open pull requests." }
+        guard !isRefreshing, let problem = status.problem else { return "Asking GitHub" }
+        return problem.explanation()
+    }
+
     // MARK: What a folder shows
 
     /// A filter's name in Settings' list.

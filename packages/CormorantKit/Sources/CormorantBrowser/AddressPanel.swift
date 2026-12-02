@@ -1,4 +1,5 @@
 import CormorantCore
+import CormorantLiveFolders
 import Foundation
 
 /// What a panel for typing an address or search lists and does, whatever draws it: the iPhone's
@@ -23,20 +24,38 @@ public enum AddressPanel {
     public struct Shown {
         /// Search Tabs only: how many tabs, and how many match.
         public var tabsHeader = ""
-        /// Composing a new tab, before anything is typed: the Space's pinned tabs, as tiles.
-        public var pins: [Tab] = []
+        /// Composing a new tab, before anything is typed: the Space's pins and pinned folders, in the
+        /// switcher's order (tiles, then the pinned list).
+        public var pinItems: [SidebarItem] = []
+        /// With `pinItems`, after them: the Space's live folders that show here.
+        public var liveFolders: [LiveFolder] = []
         public var openTabs: [Tab] = []
+        /// Typed text that matches pull requests in a live folder's rows, by title, repository, author
+        /// or number: already on the device, so no request to GitHub.
+        public var pullRequests: [PullRequestMatch] = []
         public var pages: [HistoryEntry] = []
         public var closed: [ArchivedTab] = []
         public var searches: [SearchSuggestion] = []
         /// Incognito before anything is typed: says what it keeps (nothing).
         public var incognitoNote = false
 
+        /// `pinItems`' pins on their own, without the folders.
+        public var pins: [Tab] {
+            pinItems.compactMap { if case .tab(let tab) = $0 { tab } else { nil } }
+        }
+
         /// Nothing to list. Search Tabs always has its line, "0 matches" included.
         public var isEmpty: Bool {
-            tabsHeader.isEmpty && pins.isEmpty && openTabs.isEmpty && pages.isEmpty && closed.isEmpty && searches.isEmpty
-                && !incognitoNote
+            tabsHeader.isEmpty && pinItems.isEmpty && liveFolders.isEmpty && openTabs.isEmpty && pullRequests.isEmpty
+                && pages.isEmpty && closed.isEmpty && searches.isEmpty && !incognitoNote
         }
+    }
+
+    /// A pull request the typed text matches, with the live folder whose row it is.
+    public struct PullRequestMatch: Identifiable {
+        public var pullRequest: GitHubPullRequest
+        public var folder: LiveFolder
+        public var id: String { "\(folder.id):\(pullRequest.id)" }
     }
 
     /// Typing pauses this long before the engine is asked, so a quick word is one request, not five.
@@ -45,8 +64,10 @@ public enum AddressPanel {
     /// What the panel lists for `query` (the typed text; nil for none), with `lookup` the latest
     /// history and engine results. Open tabs are the active Space's, or with `tabsFromEverySpace`
     /// those of every Space but archived ones and Incognito (from Incognito, only its own).
+    /// `liveFolders` (signed in, a folder's switch on) adds the active Space's live folders to a new
+    /// tab's pins and, for typed text, the pull requests it matches.
     public static func shown(for query: String?, lookup: Lookup, in store: BrowserStore,
-                             tabsFromEverySpace: Bool = false) -> Shown {
+                             liveFolders: LiveFolders? = nil, tabsFromEverySpace: Bool = false) -> Shown {
         if store.isSearchingTabs {
             let search = TabSearch(tabs: store.tabs, query: query)
             return Shown(tabsHeader: search.header, openTabs: search.tabs)
@@ -64,12 +85,20 @@ public enum AddressPanel {
         guard let query else {
             // Most recently closed first.
             let recentlyClosed = closed.sorted { $0.archivedAt > $1.archivedAt }
-            // A new tab's panel starts with the Space's pins (tiles, then the pinned list's loose pins),
-            // which then aren't listed again as open tabs. A pinned folder's tabs are listed as open tabs.
-            let pins: [Tab] = store.isComposingNewTab || store.activeTab == nil
-                ? store.pinRow.compactMap { item -> Tab? in if case .tab(let tab) = item { tab } else { nil } } : []
-            let openTabs = candidates.filter { tab in !pins.contains { $0.id == tab.id } }
-            return Shown(pins: pins, openTabs: Array(openTabs.prefix(rowLimit)), closed: Array(recentlyClosed.prefix(rowLimit)))
+            // A new tab's panel starts with the Space's pins and pinned folders (tiles, then the pinned
+            // list), then its live folders: none of their tabs are listed again as open tabs.
+            guard store.isComposingNewTab || store.activeTab == nil else {
+                return Shown(openTabs: Array(candidates.prefix(rowLimit)), closed: Array(recentlyClosed.prefix(rowLimit)))
+            }
+            let pinItems = store.pinRow
+            let shownLiveFolders = liveFolders.map { service in
+                store.activeLiveFolders.filter { service.isEnabled($0) }
+            } ?? []
+            var shownElsewhere = Set(pinItems.flatMap(\.tabs).map(\.id))
+            if !shownLiveFolders.isEmpty { shownElsewhere.formUnion(store.tabsShownAsLiveFolderRows()) }
+            let openTabs = candidates.filter { !shownElsewhere.contains($0.id) }
+            return Shown(pinItems: pinItems, liveFolders: shownLiveFolders, openTabs: Array(openTabs.prefix(rowLimit)),
+                         closed: Array(recentlyClosed.prefix(rowLimit)))
         }
         // Until this query's own results arrive, the last ones that still fit it stand in, so rows
         // don't blink out and back on every key.
@@ -87,8 +116,38 @@ public enum AddressPanel {
             engineSuggestions: current ? lookup.engineSuggestions
                 : lookup.engineSuggestions.filter { $0.lowercased().hasPrefix(query.lowercased()) }
         )
-        return Shown(openTabs: suggestions.openTabs, pages: suggestions.pages,
-                     closed: suggestions.closed, searches: suggestions.searches)
+        // A pull request whose tab is already listed is found as that tab.
+        let listed = Set(suggestions.openTabs.map(\.id))
+        let pullRequests = liveFolders.map { pullRequests(matching: query, in: $0, store: store) }?
+            .filter { match in
+                store.state.liveFolderTab(match.folder.id, item: match.pullRequest.id).map { !listed.contains($0.id) } ?? true
+            } ?? []
+        return Shown(openTabs: suggestions.openTabs, pullRequests: Array(pullRequests.prefix(pullRequestLimit)),
+                     pages: suggestions.pages, closed: suggestions.closed, searches: suggestions.searches)
+    }
+
+    /// The pull requests `query` matches in every live folder that shows (its switch on), in each
+    /// folder's order. Not an archived Space's: choosing one would bring the Space back.
+    static func pullRequests(matching query: String, in liveFolders: LiveFolders, store: BrowserStore) -> [PullRequestMatch] {
+        guard liveFolders.isSignedIn else { return [] }
+        let shown = store.state.liveFolders.filter {
+            liveFolders.isEnabled($0) && store.state.space($0.spaceID)?.isArchived != true
+        }
+        return shown.flatMap { folder in
+            liveFolders.rows(folder).filter { matches(query, $0) }.map { PullRequestMatch(pullRequest: $0, folder: folder) }
+        }
+    }
+
+    /// Every word of `query` is in the pull request's title, `owner/repo` or author (ignoring case),
+    /// or is its `#number` exactly: "fee", "cormorant #67" and "dependabot astro" all find theirs, and
+    /// "#1" finds #1, not #12.
+    public nonisolated static func matches(_ query: String, _ pullRequest: GitHubPullRequest) -> Bool {
+        let words = query.lowercased().split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return false }
+        let text = [pullRequest.title, pullRequest.repository, pullRequest.author ?? ""].joined(separator: " ").lowercased()
+        return words.allSatisfy { word in
+            word.hasPrefix("#") && word.count > 1 ? word == "#\(pullRequest.number)" : text.contains(word)
+        }
     }
 
     /// History matches for `query` at once, then (for a search, not an address) the engine's
@@ -150,6 +209,7 @@ public enum AddressPanel {
     }
 
     private static let rowLimit = 6
+    private static let pullRequestLimit = 4
 
     /// The tabs of every Space but archived ones (choosing one would bring its Space back),
     /// most recently viewed first; from Incognito, only its own.

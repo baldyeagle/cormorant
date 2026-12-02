@@ -82,36 +82,34 @@ struct OcticonMark: View {
     }
 }
 
-/// A live folder's glyph: the normal folder in the Space's color with the source's mark on it (or
-/// the icon chosen for it in Settings).
+/// A live folder's glyph: the Mac's folder in the Space's color with the source's mark (or the icon
+/// chosen for it in Settings) on its face, which tips back with it as it opens (`FolderDrawing`).
 struct LiveFolderGlyph: View {
     let icon: String?
     let accent: Color
-    /// The folder symbol's point size.
+    /// About the point size an SF Symbol folder this size would have: the drawing is 1.25 times as wide.
     let size: CGFloat
+    var isOpen = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Image(systemName: "folder.fill")
-            .font(.system(size: size, weight: .semibold))
-            .foregroundStyle(accent)
-            .overlay {
-                // On the folder's body, below its tab.
-                Group {
-                    if let icon {
-                        Image(systemName: icon)
-                            .font(.system(size: size * 0.36, weight: .bold))
-                    } else {
-                        Image(.octiconMarkGitHub)
-                            .renderingMode(.template)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: size * 0.42, height: size * 0.42)
-                    }
+        let width = size * 1.25
+        FolderDrawing(isOpen: isOpen, tint: accent, width: width) {
+            Group {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: width * 0.39, weight: .bold))
+                } else {
+                    Image(.octiconMarkGitHub)
+                        .renderingMode(.template)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: width * 0.44, height: width * 0.44)
                 }
-                .foregroundStyle(.white)
-                .offset(y: size * 0.07)
             }
-            .accessibilityHidden(true)
+            .foregroundStyle(.white)
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: isOpen)
     }
 }
 
@@ -121,6 +119,8 @@ struct LiveFolderGlyph: View {
 struct LiveFolderTile: View {
     let folder: LiveFolder
     let accent: Color
+    /// Its contents are showing (the new tab panel's grid): the folder opens and the tile is ringed.
+    var isOpen = false
     @ScaledMetric(relativeTo: .caption) private var scaledSide: CGFloat = 60
 
     private var side: CGFloat { min(scaledSide, 84) }
@@ -128,7 +128,7 @@ struct LiveFolderTile: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            LiveFolderGlyph(icon: folder.icon, accent: accent, size: side * 0.42)
+            LiveFolderGlyph(icon: folder.icon, accent: accent, size: side * 0.42, isOpen: isOpen)
                 .frame(width: side, height: side)
                 .background {
                     RoundedRectangle(cornerRadius: radius, style: .continuous)
@@ -138,6 +138,13 @@ struct LiveFolderTile: View {
                         }
                 }
                 .shadow(color: .black.opacity(0.08), radius: 4, y: 1)
+                .overlay {
+                    if isOpen {
+                        RoundedRectangle(cornerRadius: radius + 4, style: .continuous)
+                            .strokeBorder(accent, lineWidth: 2.5)
+                            .padding(-4)
+                    }
+                }
             Text(folder.name)
                 .font(.caption2)
                 .foregroundStyle(.secondary)

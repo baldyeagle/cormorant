@@ -1,10 +1,13 @@
 import AppKit
 import CormorantBrowser
 import CormorantCore
+import CormorantLiveFolders
 import SwiftUI
 
 /// ⌘T's new tab, centered over the page, or ⌘L's edit of this tab's address, out of the sidebar:
 /// a field with what it would open listed under it, ↑↓ to choose, ↩ to open, ⌘↩ in the background.
+/// ⌘T lists the Space's pins, pinned folders and live folders first; a folder opens in place (→, ↩ or
+/// a click) to list its tabs or pull requests under it, and closes again with ←.
 struct CommandBar: View {
     enum Mode {
         case newTab
@@ -24,7 +27,11 @@ struct CommandBar: View {
     /// This site's pages, for ⌘L before anything's typed.
     @State private var sitePages: [HistoryEntry] = []
     @State private var selectedIndex = 0
+    /// The pinned folder or live folder open in the list, its tabs or pull requests under it.
+    @State private var openFolderID: UUID?
     @FocusState private var fieldFocused: Bool
+    @Environment(LiveFolders.self) private var liveFolders: LiveFolders?
+    @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.displayScale) private var displayScale
 
@@ -50,6 +57,7 @@ struct CommandBar: View {
                                 ForEach(section.rows) { row in
                                     let index = rows.firstIndex { $0.id == row.id } ?? 0
                                     rowView(row, isSelected: index == selectedIndex)
+                                        .padding(.leading, row.isInFolder ? 28 : 0)
                                         .id(row.id)
                                         .onTapGesture { open(row, inBackground: NSEvent.modifierFlags.contains(.command)) }
                                         .onHover { if $0 { selectedIndex = index } }
@@ -85,6 +93,14 @@ struct CommandBar: View {
         .onChange(of: query) { selectedIndex = firstSelection }
         .task { completionHosts = await store.browsingHistory?.completionHosts(profile: store.activeProfileID) ?? [] }
         .task(id: query) { await lookUp() }
+        // An open live folder counts as on screen, so an old list refreshes while it's open here.
+        .onChange(of: openFolderID) { old, new in
+            if let old, store.state.liveFolder(old) != nil { liveFolders?.setOnScreen(old, false) }
+            if let new, store.state.liveFolder(new) != nil { liveFolders?.setOnScreen(new, true) }
+        }
+        .onDisappear {
+            if let openFolderID, store.state.liveFolder(openFolderID) != nil { liveFolders?.setOnScreen(openFolderID, false) }
+        }
     }
 
     private var surface: Color {
@@ -112,6 +128,19 @@ struct CommandBar: View {
                 }
                 .onKeyPress(.upArrow) {
                     selectedIndex = max(selectedIndex - 1, firstSelection)
+                    return .handled
+                }
+                // Only with nothing typed, where there's no caret to move: folders show only then.
+                .onKeyPress(.rightArrow) {
+                    guard query == nil, rows.indices.contains(selectedIndex), let folderID = rows[selectedIndex].folderID,
+                          openFolderID != folderID else { return .ignored }
+                    toggleFolder(folderID)
+                    return .handled
+                }
+                .onKeyPress(.leftArrow) {
+                    guard query == nil, let openFolderID, rows.indices.contains(selectedIndex),
+                          rows[selectedIndex].folderID == openFolderID || rows[selectedIndex].isInFolder else { return .ignored }
+                    toggleFolder(openFolderID)
                     return .handled
                 }
                 .onKeyPress(.return, phases: .down) { press in
@@ -168,6 +197,14 @@ struct CommandBar: View {
         case open(URL)
         case pasteAndGo
         case tab(CormorantCore.Tab)
+        /// A pinned folder, with its tabs; open, they follow it as `folderTab`s.
+        case folder(Folder, tabs: [CormorantCore.Tab])
+        case folderTab(CormorantCore.Tab)
+        case liveFolder(LiveFolder)
+        /// A live folder's row: under its open folder (`inFolder`), or found by the typed text.
+        case pullRequest(GitHubPullRequest, LiveFolder, inFolder: Bool)
+        /// Under an open live folder with no rows: why (`signIn`: it needs a sign-in, which ↩ starts).
+        case liveFolderNote(LiveFolder, String, signIn: Bool)
         case page(HistoryEntry)
         case closed(ArchivedTab)
         case search(SearchSuggestion)
@@ -177,9 +214,32 @@ struct CommandBar: View {
             case .open(let url): "open:\(url.absoluteString)"
             case .pasteAndGo: "paste"
             case .tab(let tab): "tab:\(tab.id)"
+            case .folder(let folder, _): "folder:\(folder.id)"
+            case .folderTab(let tab): "folderTab:\(tab.id)"
+            case .liveFolder(let folder): "liveFolder:\(folder.id)"
+            case .pullRequest(let pullRequest, let folder, _): "pullRequest:\(folder.id):\(pullRequest.id)"
+            case .liveFolderNote(let folder, _, _): "liveFolderNote:\(folder.id)"
             case .page(let entry): "page:\(entry.key)"
             case .closed(let entry): "closed:\(entry.id)"
             case .search(let suggestion): "search:\(suggestion.query)"
+            }
+        }
+
+        /// The folder a folder row opens.
+        var folderID: UUID? {
+            switch self {
+            case .folder(let folder, _): folder.id
+            case .liveFolder(let folder): folder.id
+            default: nil
+            }
+        }
+
+        /// Listed under its open folder, indented.
+        var isInFolder: Bool {
+            switch self {
+            case .folderTab, .liveFolderNote: true
+            case .pullRequest(_, _, let inFolder): inFolder
+            default: false
             }
         }
     }
@@ -198,9 +258,9 @@ struct CommandBar: View {
             let site = sitePages.filter { $0.key != here }.prefix(6).map(Row.page)
             return [Section(title: nil, rows: paste), Section(title: host, rows: Array(site))].filter { !$0.rows.isEmpty }
         }
-        let shown = AddressPanel.shown(for: query, lookup: lookup, in: store, tabsFromEverySpace: true)
+        let shown = AddressPanel.shown(for: query, lookup: lookup, in: store, liveFolders: liveFolders, tabsFromEverySpace: true)
         var top: [Row] = []
-        var tabs = shown.pins + shown.openTabs
+        var tabs = pinRows(shown) + shown.openTabs.map(Row.tab)
         var searches = shown.searches
         // What the text itself does comes first, so ↩ always does it.
         switch query == nil ? nil : AddressResolver.resolve(text, engine: store.settings.searchEngine) {
@@ -208,7 +268,7 @@ struct CommandBar: View {
             // A tab already there, to switch to rather than open the page again.
             if let tab = AddressPanel.openTab(on: url, in: store, tabsFromEverySpace: true) {
                 top = [.tab(tab)]
-                tabs.removeAll { $0.id == tab.id }
+                tabs.removeAll { $0.id == Row.tab(tab).id }
             } else {
                 top = [.open(url)]
             }
@@ -222,11 +282,50 @@ struct CommandBar: View {
         }
         return [
             Section(title: nil, rows: top),
-            Section(title: "Tabs", rows: tabs.map(Row.tab)),
+            Section(title: "Tabs", rows: tabs),
+            Section(title: "Pull Requests", rows: shown.pullRequests.map { .pullRequest($0.pullRequest, $0.folder, inFolder: false) }),
             Section(title: "History", rows: shown.pages.map(Row.page)),
             Section(title: "Recently closed", rows: shown.closed.map(Row.closed)),
             Section(title: "Search", rows: searches.map(Row.search)),
         ].filter { !$0.rows.isEmpty }
+    }
+
+    /// The Space's pins and pinned folders, then its live folders, each open folder's tabs or pull
+    /// requests after it.
+    private func pinRows(_ shown: AddressPanel.Shown) -> [Row] {
+        var rows: [Row] = []
+        for item in shown.pinItems {
+            switch item {
+            case .tab(let tab):
+                rows.append(.tab(tab))
+            case .folder(let folder, let tabs):
+                rows.append(.folder(folder, tabs: tabs))
+                if openFolderID == folder.id { rows += tabs.map(Row.folderTab) }
+            }
+        }
+        for folder in shown.liveFolders {
+            rows.append(.liveFolder(folder))
+            if openFolderID == folder.id, let liveFolders {
+                let pullRequests = liveFolders.isSignedIn ? liveFolders.rows(folder) : []
+                if !liveFolders.isSignedIn {
+                    rows.append(.liveFolderNote(folder, "Sign In to GitHub", signIn: true))
+                } else if pullRequests.isEmpty {
+                    rows.append(.liveFolderNote(folder, LiveFolderWording.emptyNote(
+                        liveFolders.status(folder.id), isRefreshing: liveFolders.refreshing.contains(folder.id)), signIn: false))
+                }
+                rows += pullRequests.map { .pullRequest($0, folder, inFolder: true) }
+            }
+        }
+        return rows
+    }
+
+    /// Opens or closes the folder in place, keeping it the chosen row: opening one closes another
+    /// above it, which moves every row under that one up.
+    private func toggleFolder(_ folderID: UUID) {
+        withAnimation(.snappy(duration: 0.2)) {
+            openFolderID = openFolderID == folderID ? nil : folderID
+        }
+        if let index = sections.flatMap(\.rows).firstIndex(where: { $0.folderID == folderID }) { selectedIndex = index }
     }
 
     @ViewBuilder
@@ -257,6 +356,20 @@ struct CommandBar: View {
         case .open: Image(systemName: "globe").foregroundStyle(.secondary)
         case .pasteAndGo: Image(systemName: "arrow.right").foregroundStyle(.secondary)
         case .tab(let tab): favicon(tab.url)
+        case .folderTab(let tab): favicon(tab.pinnedURL ?? tab.url)
+        case .folder(let folder, _):
+            FolderDrawing(isOpen: openFolderID == folder.id, tint: tint) { FolderSymbol(icon: folder.icon) }
+                .animation(.snappy(duration: 0.2), value: openFolderID)
+        case .liveFolder(let folder):
+            FolderDrawing(isOpen: openFolderID == folder.id, tint: tint) {
+                if let icon = folder.icon { FolderSymbol(icon: icon) } else { Octicon.markGitHub.image(size: 8).foregroundStyle(.white) }
+            }
+            .animation(.snappy(duration: 0.2), value: openFolderID)
+        case .pullRequest(let pullRequest, _, _):
+            (pullRequest.isDraft ? Octicon.draft : Octicon.pullRequest).image(size: 14)
+                .foregroundStyle(pullRequest.isDraft ? GitHubColor.draft : GitHubColor.open)
+        case .liveFolderNote(_, _, let signIn):
+            Image(systemName: signIn ? "person.crop.circle.badge.plus" : "info.circle").foregroundStyle(.secondary)
         case .page: Image(systemName: "clock").foregroundStyle(.secondary)
         case .closed: Image(systemName: "arrow.uturn.backward").foregroundStyle(.secondary)
         case .search: Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -281,6 +394,23 @@ struct CommandBar: View {
             Text("Paste and Go")
         case .tab(let tab):
             titled(tab.displayTitle, tab.url.map(Self.shortAddress))
+        case .folderTab(let tab):
+            titled(tab.pinName, (tab.pinnedURL ?? tab.url).map(Self.shortAddress))
+        case .folder(let folder, _):
+            Text(folder.name)
+        case .liveFolder(let folder):
+            Text(verbatim: folder.name)
+        case .pullRequest(let pullRequest, _, _):
+            // Written by whoever opened the pull request: never read as Markdown.
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: pullRequest.title)
+                    .foregroundStyle(pullRequest.isDraft ? .secondary : .primary)
+                Text(verbatim: LiveFolderWording.subtitle(pullRequest))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        case .liveFolderNote(_, let note, let signIn):
+            Text(note).foregroundStyle(signIn ? .primary : .secondary)
         case .page(let entry):
             titled(entry.displayTitle, Self.shortAddress(entry.url))
         case .closed(let entry):
@@ -314,6 +444,27 @@ struct CommandBar: View {
             Text("Switch to Tab").foregroundStyle(.secondary)
         case .pasteAndGo:
             Text("⇧⌘V").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+        case .folder(let folder, let tabs):
+            HStack(spacing: 6) {
+                Text(tabs.count == 1 ? "1 tab" : "\(tabs.count) tabs")
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(openFolderID == folder.id ? 90 : 0))
+            }
+            .foregroundStyle(.secondary)
+        case .liveFolder(let folder):
+            HStack(spacing: 6) {
+                if let liveFolders {
+                    Text(liveFolders.isSignedIn ? LiveFolderWording.updated(liveFolders.status(folder.id).lastSuccessAt, now: .now)
+                         : "Not signed in")
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10, weight: .semibold))
+                    .rotationEffect(.degrees(openFolderID == folder.id ? 90 : 0))
+            }
+            .foregroundStyle(.secondary)
+        case .pullRequest(let pullRequest, _, _):
+            PullRequestMarks(pullRequest: pullRequest)
         default:
             if isSelected { Text("↩").foregroundStyle(.secondary) }
         }
@@ -408,8 +559,19 @@ struct CommandBar: View {
             }
         case .pasteAndGo:
             if let pasted = NSPasteboard.general.string(forType: .string) { store.submit(pasted) }
-        case .tab(let tab):
+        case .tab(let tab), .folderTab(let tab):
             store.activate(tab.id)
+        case .folder(let folder, _):
+            // Opens or closes in place; the bar stays.
+            return toggleFolder(folder.id)
+        case .liveFolder(let folder):
+            return toggleFolder(folder.id)
+        case .pullRequest(let pullRequest, let folder, _):
+            guard pullRequest.hasGitHubURL else { return }
+            store.openLiveFolderItem(pullRequest.url, item: pullRequest.id, inLiveFolder: folder.id)
+        case .liveFolderNote(_, _, let signIn):
+            guard signIn else { return }
+            openWindow(id: GitHubSignInView.windowID)
         case .page(let entry):
             if inBackground { openInBackground(entry.url) } else { store.open(historyPage: entry.url) }
         case .closed(let entry):
@@ -423,6 +585,8 @@ struct CommandBar: View {
         }
         dismiss()
     }
+
+    private var tint: Color { store.state.activeSpace.color.color }
 
     private func openInBackground(_ url: URL) {
         _ = store.openLink(url, inBackground: true, inSpace: nil, from: nil, handoff: nil)

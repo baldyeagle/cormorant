@@ -261,7 +261,7 @@ private struct PullRequestRow: View {
 }
 
 /// The marks at the end of a row's second line, in GitHub's order: stack, review, checks.
-private struct PullRequestMarks: View {
+struct PullRequestMarks: View {
     let pullRequest: GitHubPullRequest
 
     var body: some View {

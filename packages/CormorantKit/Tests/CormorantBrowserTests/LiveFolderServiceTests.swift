@@ -67,9 +67,10 @@ private final class ScriptedGitHub: HTTPTransport {
     }
 }
 
-private func pullRequest(_ id: String, head: String = "sha1", checks: String = "SUCCESS") -> String {
+private func pullRequest(_ id: String, head: String = "sha1", checks: String = "SUCCESS", title: String = "Fix",
+                         number: Int = 1) -> String {
     """
-    {"__typename":"PullRequest","id":"\(id)","number":1,"title":"Fix","url":"https://github.com/octo/app/pull/1",\
+    {"__typename":"PullRequest","id":"\(id)","number":\(number),"title":"\(title)","url":"https://github.com/octo/app/pull/\(number)",\
     "isDraft":false,"updatedAt":"2026-12-01T10:00:00Z","reviewDecision":null,"headRefOid":"\(head)",\
     "repository":{"nameWithOwner":"octo/app"},"author":{"__typename":"User","login":"octocat"},\
     "statusCheckRollup":{"state":"\(checks)"},"stack":null,"stackEntry":null,"reviews":{"nodes":[]}}
@@ -388,6 +389,107 @@ struct LiveFolderServiceTests {
         #expect(!rig.store.listedTabs.contains { $0.id == first })
         rig.folders.signOut()
         #expect(rig.store.listedTabs.contains { $0.id == first })
+    }
+
+    @Test func aNewTabListsTheSpacesLiveFolderAndNotItsRowsTabsAgain() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        let rowTab = try #require(rig.store.openLiveFolderItem(URL(string: "https://github.com/octo/app/pull/1")!,
+                                                               item: "PR_a", inLiveFolder: folder.id))
+        let other = try #require(rig.store.openLink(URL(string: "https://example.com/")!, inBackground: false, inSpace: nil,
+                                                    from: nil, handoff: nil))
+
+        rig.store.newTab()
+        var shown = AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.liveFolders.map(\.id) == [folder.id])
+        #expect(!shown.openTabs.contains { $0.id == rowTab }, "its row is in the folder")
+        #expect(shown.openTabs.contains { $0.id == other })
+        #expect(AddressPanel.shown(for: nil, lookup: .init(), in: rig.store).liveFolders.isEmpty, "no live folders asked for")
+
+        // The GitHub switch off here: no folder, and its row's tab is an ordinary tab again.
+        rig.store.set(Settings.gitHubLiveFolders, to: false, at: .device)
+        shown = AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.liveFolders.isEmpty)
+        #expect(shown.openTabs.contains { $0.id == rowTab })
+        rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .device)
+
+        // Only a new tab's panel: not editing this tab's address.
+        rig.store.cancelComposing()
+        #expect(AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders).liveFolders.isEmpty)
+    }
+
+    @Test func aNewTabListsPinnedFoldersAndNotTheirTabsAgain() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let open = { (path: String) in
+            rig.store.openLink(URL(string: "https://example.com/\(path)")!, inBackground: false, inSpace: nil, from: nil, handoff: nil)
+        }
+        let pin = try #require(open("pin"))
+        let inFolder = try #require(open("folder"))
+        let loose = try #require(open("loose"))
+        rig.store.pin(pin)
+        rig.store.pin(inFolder, place: .list)
+        let folderID = try #require(rig.store.newFolder(with: inFolder, name: "Research"))
+
+        rig.store.newTab()
+        let shown = AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.pinItems.map(\.id) == [pin, folderID])
+        #expect(shown.pins.map(\.id) == [pin])
+        #expect(!shown.openTabs.contains { $0.id == inFolder }, "its folder's tile has it")
+        #expect(shown.openTabs.contains { $0.id == loose })
+    }
+
+    @Test func typingFindsALiveFoldersPullRequestsByTitleRepositoryAuthorOrNumber() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a"), pullRequest("PR_b", title: "Shall: fee tiers", number: 645)]))
+        await rig.folders.refresh(folder.id, force: true)
+        rig.store.newTab()
+        func found(_ query: String) -> [String] {
+            AddressPanel.shown(for: query, lookup: .init(), in: rig.store, liveFolders: rig.folders).pullRequests.map(\.pullRequest.id)
+        }
+        #expect(found("fee") == ["PR_b"])
+        #expect(found("#645") == ["PR_b"])
+        #expect(found("octo/app fix") == ["PR_a"])
+        #expect(Set(found("octocat")) == ["PR_a", "PR_b"], "the author")
+        #expect(found("nothing like it").isEmpty)
+        #expect(found("#64").isEmpty, "a number is matched whole")
+        #expect(AddressPanel.matches("#1", try #require(rig.folders.rows(folder).first { $0.id == "PR_a" })))
+        #expect(AddressPanel.shown(for: "fee", lookup: .init(), in: rig.store).pullRequests.isEmpty, "no live folders asked for")
+
+        // Hidden, switched off or signed out: not found.
+        let hidden = try #require(rig.folders.rows(folder).first { $0.id == "PR_b" })
+        rig.folders.hide(hidden, in: folder.id, for: .oneHour)
+        #expect(found("fee").isEmpty)
+        rig.folders.unhide(hidden.id, in: folder.id)
+        rig.store.set(Settings.gitHubLiveFolders, to: false, at: .device)
+        #expect(found("fee").isEmpty)
+        rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .device)
+        rig.folders.signOut()
+        #expect(found("fee").isEmpty)
+    }
+
+    @Test func aPullRequestWhoseTabIsListedIsFoundAsThatTab() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        rig.store.newTab()
+        var shown = AddressPanel.shown(for: "octo/app", lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.pullRequests.map(\.pullRequest.id) == ["PR_a"], "no tab on it yet")
+
+        let rowTab = try #require(rig.store.openLiveFolderItem(URL(string: "https://github.com/octo/app/pull/1")!,
+                                                               item: "PR_a", inLiveFolder: folder.id))
+        _ = rig.store.openLink(URL(string: "https://example.com/")!, inBackground: false, inSpace: nil, from: nil, handoff: nil)
+        rig.store.newTab()
+        shown = AddressPanel.shown(for: "octo/app", lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.openTabs.map(\.id) == [rowTab])
+        #expect(shown.pullRequests.isEmpty, "listed once, as its tab")
     }
 
     @Test func aRelaunchShowsTheLastListAtOnce() async throws {

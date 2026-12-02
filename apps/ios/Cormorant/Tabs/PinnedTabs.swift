@@ -1,5 +1,6 @@
 import CormorantBrowser
 import CormorantCore
+import CormorantLiveFolders
 import SwiftUI
 
 /// A pinned tab as a tile: its pinned site's icon on a rounded square, its name under it. While it's
@@ -23,6 +24,7 @@ struct PinTile: View {
         let look = isActive ? favicons.look(for: url) : nil
         VStack(spacing: 6) {
             FaviconView(favicons: favicons, url: url, host: url?.displayHost ?? "", side: side * 0.46, whitensDarkGlyphs: true)
+                .checksBadge(url: tab.url, side: side * 0.46)
                 .frame(width: side, height: side)
                 .background {
                     ZStack {
@@ -74,10 +76,12 @@ struct PinTile: View {
 
 extension CormorantCore.Tab {
     /// What VoiceOver says of a pin besides its name.
-    func pinAccessibilityValue(isActive: Bool) -> String {
+    /// `checks`: the dot on its favicon, when it's on a pull request (`ChecksBadge`).
+    func pinAccessibilityValue(isActive: Bool, checks: LiveFolderWording.ChecksMark? = nil) -> String {
         var parts = ["Pinned"]
         if isActive { parts.append("on screen") }
         if isAwayFromPin { parts.append("away from its pinned page") }
+        if let checks { parts.append(checks.label) }
         return parts.joined(separator: ", ")
     }
 }
@@ -146,8 +150,9 @@ struct RenamePinAlert: ViewModifier {
 }
 
 /// The switcher's row of the Space's pins (`BrowserStore.pinRow`), above its cards: the tiles, then
-/// the pinned list's pins as tiles and its folders as folder tiles. Tap a pin to open it, a folder to
-/// open its panel; long-press either for its menu; drag a pin onto another to take its place.
+/// the pinned list's pins as tiles and its folders as folder tiles, then its live folders. Tap a pin to
+/// open it, a folder to open its panel; long-press any for its menu; drag a pin onto another to take
+/// its place.
 struct PinnedRow: View {
     @Environment(BrowserStore.self) private var store
     let items: [SidebarItem]
@@ -159,6 +164,12 @@ struct PinnedRow: View {
     let onMove: (CormorantCore.Tab, UUID) -> Void
     let onClose: (CormorantCore.Tab) -> Void
     let onFolderPrompt: (FolderPrompt) -> Void
+    /// The Space's live folders shown here (GitHub's switch on), after the pins.
+    var liveFolders: [LiveFolder] = []
+    /// The live folder's tile on screen, for the panel that grows from it.
+    var onOpenLiveFolder: (LiveFolder, CGRect) -> Void = { _, _ in }
+    var onLiveFolderSettings: () -> Void = {}
+    @Environment(LiveFolders.self) private var liveFolderService
     @State private var frames: [UUID: CGRect] = [:]
     @State private var renaming: UUID?
 
@@ -171,6 +182,7 @@ struct PinnedRow: View {
                     case .folder(let folder, let tabs): folderTile(folder, tabs: tabs)
                     }
                 }
+                ForEach(liveFolders) { liveFolderTile($0) }
             }
             .padding(.horizontal, 20)
             // Room for the ring and the slash badge.
@@ -211,7 +223,8 @@ struct PinnedRow: View {
             return withAnimation(.snappy(duration: 0.25)) { move(id, onto: tab) }
         }
         .accessibilityLabel(tab.pinName)
-        .accessibilityValue(tab.pinAccessibilityValue(isActive: isActive))
+        .accessibilityValue(tab.pinAccessibilityValue(
+            isActive: isActive, checks: LiveFolderWording.checksMark(liveFolderService.checks(forTabAt: tab.url))))
         .accessibilityHint("Opens this pinned tab")
         .accessibilityIdentifier("PinnedTab")
         .accessibilityActions {
@@ -257,6 +270,29 @@ struct PinnedRow: View {
         }
     }
 
+    private func liveFolderTile(_ folder: LiveFolder) -> some View {
+        let status = LiveFolderWording.status(liveFolderService.status(folder.id),
+                                              isRefreshing: liveFolderService.refreshing.contains(folder.id), now: .now)
+        return Button {
+            onOpenLiveFolder(folder, frames[folder.id] ?? .zero)
+        } label: {
+            LiveFolderTile(folder: folder, accent: accent)
+        }
+        .buttonStyle(.plain)
+        .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames[folder.id] = $0 }
+        .contextMenu {
+            LiveFolderMenu(folder: folder, showsStatus: true, onSettings: onLiveFolderSettings)
+        }
+        .accessibilityLabel(folder.name)
+        .accessibilityValue(liveFolderService.isSignedIn ? "Live folder, \(status)" : "Live folder, not signed in")
+        .accessibilityHint("Opens this live folder")
+        .accessibilityIdentifier("LiveFolderTile")
+        .accessibilityActions {
+            Button("Refresh") { Task { await liveFolderService.refresh(folder.id, force: true) } }
+            Button("Live Folder Settings", action: onLiveFolderSettings)
+        }
+    }
+
     /// A pin dropped on another takes its place, joining the tiles or the pinned list as that one is.
     @discardableResult
     private func move(_ id: UUID, onto target: CormorantCore.Tab) -> Bool {
@@ -271,6 +307,7 @@ struct PinnedRow: View {
 /// to go to it.
 struct PinGrid: View {
     @Environment(BrowserStore.self) private var store
+    @Environment(LiveFolders.self) private var liveFolders: LiveFolders?
     let pins: [CormorantCore.Tab]
     let onOpen: (CormorantCore.Tab) -> Void
 
@@ -286,7 +323,8 @@ struct PinGrid: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(tab.pinName)
-                .accessibilityValue(tab.pinAccessibilityValue(isActive: isActive))
+                .accessibilityValue(tab.pinAccessibilityValue(
+                    isActive: isActive, checks: LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: tab.url))))
                 .accessibilityHint("Goes to this pinned tab")
                 .accessibilityIdentifier("PinGridTab")
             }

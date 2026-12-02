@@ -39,6 +39,7 @@ private struct Tile: View {
     let context: SidebarContext
     @State private var hovering = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
         let store = context.store
@@ -47,6 +48,7 @@ private struct Tile: View {
         // Only the tile on screen takes its icon's colours, as Arc's does.
         let look = isShown ? store.favicons.look(for: url) : nil
         Favicon(url: url, store: store, size: 20)
+            .checksBadge(url: tab.url, side: 20)
             .frame(maxWidth: .infinity)
             .frame(height: 40)
             .background {
@@ -74,6 +76,7 @@ private struct Tile: View {
             .help(tab.pinName)
             .accessibilityElement()
             .accessibilityLabel(tab.pinName)
+            .accessibilityValue(LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url))?.label ?? "")
             .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
             .popover(isPresented: context.editor.binding(renaming: tab.id), arrowEdge: .bottom) {
                 NameField(name: tab.pinName) { store.rename(tab.id, to: $0) } done: { context.editor.renaming = nil }
@@ -174,11 +177,17 @@ private struct FolderRow: View {
     }
 }
 
-/// A folder, closed or open, with its symbol drawn on it in the Space's color.
-struct FolderGlyph: View {
-    let icon: String?
+/// A folder, closed or open, with its symbol drawn on it in the Space's color, or (`mark`) any
+/// other mark on its face.
+struct FolderGlyph<Mark: View>: View {
     let isOpen: Bool
+    let mark: Mark
     @Environment(\.spaceTint) private var tint
+
+    init(isOpen: Bool, @ViewBuilder mark: () -> Mark) {
+        self.isOpen = isOpen
+        self.mark = mark()
+    }
 
     var body: some View {
         ZStack {
@@ -188,16 +197,75 @@ struct FolderGlyph: View {
             } else {
                 ClosedFolder().fill(tint)
             }
-            if let icon {
-                Image(systemName: icon)
-                    .font(.system(size: 6.5, weight: .bold))
-                    .foregroundStyle(.white)
-                    .offset(x: isOpen ? 0.6 : 0, y: isOpen ? 2.2 : 1.4)
-            }
+            FolderFace(isOpen: isOpen) { mark }
         }
         .frame(width: 18, height: 15)
         .animation(.snappy(duration: 0.22), value: isOpen)
         .accessibilityHidden(true)
+    }
+}
+
+extension FolderGlyph where Mark == FolderSymbol {
+    init(icon: String?, isOpen: Bool) {
+        self.init(isOpen: isOpen) { FolderSymbol(icon: icon) }
+    }
+}
+
+/// A folder's chosen SF Symbol, white on its face.
+struct FolderSymbol: View {
+    let icon: String?
+
+    var body: some View {
+        if let icon {
+            Image(systemName: icon)
+                .font(.system(size: 7, weight: .bold))
+                .foregroundStyle(.white)
+        }
+    }
+}
+
+/// Something drawn on a folder's front face, centred on the closed folder's body. Opening the folder
+/// tips its front toward you: the face's corners go where the open front's are, so the mark leans and
+/// shortens with it, and moves there as the folder opens and closes.
+struct FolderFace<Content: View>: View {
+    let isOpen: Bool
+    let content: Content
+
+    init(isOpen: Bool, @ViewBuilder content: () -> Content) {
+        self.isOpen = isOpen
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .position(x: FolderFaceEffect.bodyCenter.x, y: FolderFaceEffect.bodyCenter.y)
+            .frame(width: 18, height: 15)
+            .modifier(FolderFaceEffect(openness: isOpen ? 1 : 0))
+    }
+}
+
+/// On the 18 × 15 grid: the closed body (x 1…17, y 2.8…14) onto the open front, a parallelogram from
+/// its top edge (5.2…17, y 5.4) to its bottom edge (1.6…13.4, y 14). The same affine map takes every
+/// corner across: 11.8 / 16 as wide, 8.6 / 11.2 as tall, leaning left 3.6 over its height.
+struct FolderFaceEffect: GeometryEffect {
+    var openness: CGFloat
+
+    static let bodyCenter = CGPoint(x: 9, y: 8.4)
+    static let open = CGAffineTransform(a: 11.8 / 16, b: 0, c: -3.6 / 11.2, d: 8.6 / 11.2,
+                                        tx: 5.2 - 11.8 / 16 + 3.6 / 11.2 * 2.8, ty: 5.4 - 8.6 / 11.2 * 2.8)
+
+    var animatableData: CGFloat {
+        get { openness }
+        set { openness = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let open = Self.open, t = openness
+        // The grid is the view's own 18 × 15 points; scaled if it's ever drawn larger.
+        let scale = CGAffineTransform(scaleX: size.width / 18, y: size.height / 15)
+        let between = CGAffineTransform(a: 1 + (open.a - 1) * t, b: 0, c: open.c * t, d: 1 + (open.d - 1) * t,
+                                        tx: open.tx * t, ty: open.ty * t)
+        return ProjectionTransform(scale.inverted().concatenating(between).concatenating(scale))
     }
 }
 

@@ -140,7 +140,7 @@ private func temporaryFile() -> URL {
         await mac.sync()
         #expect(mac.state.tabs.compactMap(\.url) == [url("a")])
         // Tab, Home, default profile, two lists.
-        #expect(await cloud.stored.count == 5)
+        #expect(await cloud.stored.count == 6)
         #expect(phone.state.isIncognitoOpen)
 
         // A change from the Mac leaves the phone's Incognito tab where it is.
@@ -277,7 +277,7 @@ private func temporaryFile() -> URL {
         await cloud.fail(with: nil)
         await phone.sync()
         #expect(phone.engine.state == .idle)
-        #expect(await cloud.stored.count == 5)
+        #expect(await cloud.stored.count == 6)
     }
 
     @Test func anEmptiedCloudIsFilledAgainNotObeyed() async {
@@ -296,7 +296,7 @@ private func temporaryFile() -> URL {
         await mac.sync()
         #expect(phone.state.shared == before)
         #expect(mac.state.shared == before)
-        #expect(await cloud.stored.count == 6)
+        #expect(await cloud.stored.count == 7)
     }
 
     @Test func anExpiredTokenFetchesEverythingAndFindsWhatWasDeleted() async {
@@ -329,7 +329,7 @@ private func temporaryFile() -> URL {
         #expect(phone.engine.state == .disabled)
         phone.change { $0.archive(tabID: $0.tabs[0].id) }
         await phone.sync()
-        #expect(await cloud.stored.count == 5)
+        #expect(await cloud.stored.count == 6)
 
         // Back on: the tab closed while it was off is still in the cloud, and comes back.
         phone.engine.start()
@@ -351,7 +351,7 @@ private func temporaryFile() -> URL {
         #expect(phone.state.tabs.isEmpty)
         #expect(mac.state.tabs.isEmpty)
         // Home, the default profile, two lists.
-        #expect(await cloud.stored.count == 4)
+        #expect(await cloud.stored.count == 5)
     }
 
     @Test func startingFreshBringsNothingBackFromAnOldSession() async {
@@ -444,7 +444,7 @@ private func temporaryFile() -> URL {
         #expect(Set(phone.state.tabs.map(\.title)) == ["Renamed", "New", "Mine"])
         #expect(mac.state.shared == phone.state.shared)
         // Home, the default profile, two lists, three tabs.
-        #expect(await cloud.stored.count == 7)
+        #expect(await cloud.stored.count == 8)
     }
 
     /// The engine reads the state several times a round, and the work between two reads is done off
@@ -542,9 +542,9 @@ private func temporaryFile() -> URL {
 
     // MARK: Folders
 
-    /// How many folder records the cloud holds: Home, the default profile, the two lists and `tabs`
-    /// tabs are the rest.
-    private func foldersInTheCloud(tabs: Int) async -> Int { await cloud.stored.count - 4 - tabs }
+    /// How many folder records the cloud holds: Home, the default profile, the two lists, the settings
+    /// and `tabs` tabs are the rest.
+    private func foldersInTheCloud(tabs: Int) async -> Int { await cloud.stored.count - 5 - tabs }
 
     @Test func aFolderAndWhatIsInItCross() async {
         let (phone, mac) = pair()
@@ -778,6 +778,6 @@ private func temporaryFile() -> URL {
         phone.releaseSaves()
         await phone.sync()
         #expect(phone.state.tabs.isEmpty)
-        #expect(await cloud.stored.count == 4)
+        #expect(await cloud.stored.count == 5)
     }
 }

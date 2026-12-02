@@ -17,6 +17,7 @@ import SwiftUI
 /// the keyboard goes away; the owner does that by watching `isFocused`.
 struct SearchSheet: View {
     @Environment(BrowserStore.self) private var store
+    @Environment(LiveFolders.self) private var liveFolders: LiveFolders?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
     let url: URL?
@@ -386,12 +387,14 @@ struct SearchSheet: View {
         let isActive = tab.id == store.state.activeTabID
         // Composing a new tab, the tab it was opened from offers its address for editing.
         let editsTab = isActive && store.isComposingNewTab
+        let checks = LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: tab.url)).map { ", \($0.label)" } ?? ""
         return SuggestionRow(
             title: Text(tab.displayTitle), subtitle: host,
             accessibilityLabel: editsTab ? "Edit address: \(tab.displayTitle)" : tab.displayTitle,
-            accessibilityValue: editsTab ? host : "\(host), open tab"
+            accessibilityValue: editsTab ? "\(host)\(checks)" : "\(host), open tab\(checks)"
         ) {
             FaviconView(favicons: store.favicons, url: tab.url, host: host, side: iconSide, whitensDarkGlyphs: true)
+                .checksBadge(url: tab.url, side: iconSide)
         } trailing: {
             if editsTab {
                 Image(systemName: "pencil")

@@ -145,14 +145,14 @@ extension BrowserState {
     }
 
     /// The Space's other tabs and folders, in the order a list of them keeps (`listedTabs`).
-    public func listedItems(inSpace spaceID: UUID) -> [SidebarItem] {
-        grouped(listedTabs(inSpace: spaceID))
+    public func listedItems(inSpace spaceID: UUID, excluding shownElsewhere: Set<UUID> = []) -> [SidebarItem] {
+        grouped(listedTabs(inSpace: spaceID, excluding: shownElsewhere))
     }
 
     /// The Space's other tabs and folders, a folder where its most recently viewed tab is
     /// (`unpinnedTabs`): the iPhone's cards.
-    public func unpinnedItems(inSpace spaceID: UUID) -> [SidebarItem] {
-        grouped(unpinnedTabs(inSpace: spaceID))
+    public func unpinnedItems(inSpace spaceID: UUID, excluding shownElsewhere: Set<UUID> = []) -> [SidebarItem] {
+        grouped(unpinnedTabs(inSpace: spaceID, excluding: shownElsewhere))
     }
 
     /// Everything pinned in the Space as one row: the tiles, then the pinned list. The iPhone's row of tiles.

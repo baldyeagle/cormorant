@@ -13,6 +13,7 @@ public final class AppSettings {
         static let searchSuggestions = "searchSuggestions"
         static let incognitoIcon = "incognitoIcon"
         static let syncsWithICloud = "syncsWithICloud"
+        static let deviceSettings = "deviceSettings"
     }
 
     public static let customEngineID = "custom"
@@ -50,6 +51,12 @@ public final class AppSettings {
         didSet { AppGroupStorage.save(syncsWithICloud, key: Key.syncsWithICloud, to: defaults) }
     }
 
+    /// Settings set for this device only (see CormorantCore's `SettingLevels.swift`); change them
+    /// through `BrowserStore.set(_:to:at:)`.
+    public var deviceSettings: SettingValues {
+        didSet { AppGroupStorage.save(deviceSettings, key: Key.deviceSettings, to: defaults) }
+    }
+
     @ObservationIgnored private let defaults: UserDefaults
 
     public init(defaults: UserDefaults = AppGroupStorage.defaults) {
@@ -60,5 +67,6 @@ public final class AppSettings {
         searchSuggestions = AppGroupStorage.load(Bool.self, key: Key.searchSuggestions, from: defaults) ?? true
         incognitoIcon = AppGroupStorage.load(IncognitoIcon.self, key: Key.incognitoIcon, from: defaults) ?? .default
         syncsWithICloud = AppGroupStorage.load(Bool.self, key: Key.syncsWithICloud, from: defaults) ?? false
+        deviceSettings = AppGroupStorage.load(SettingValues.self, key: Key.deviceSettings, from: defaults) ?? [:]
     }
 }

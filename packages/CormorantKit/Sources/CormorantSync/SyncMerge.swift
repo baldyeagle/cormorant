@@ -18,7 +18,45 @@ enum SyncMerge {
         for key in Set(local.fields.keys).union(base.fields.keys) where local.fields[key] != base.fields[key] {
             merged.fields[key] = local.fields[key]
         }
+        // A live folder's hides merge hide by hide: one device hiding a pull request while the other
+        // lets an old hide go keeps both changes.
+        if id.kind == .liveFolder, local.fields[hiddenField] != base.fields[hiddenField] {
+            merged.fields[hiddenField] = .array(byID(base: elements(base.fields[hiddenField]),
+                                                    local: elements(local.fields[hiddenField]),
+                                                    remote: elements(remote.fields[hiddenField])))
+        }
         return merged
+    }
+
+    static let hiddenField = "hidden"
+
+    private static func elements(_ value: JSONValue?) -> [JSONValue] {
+        if case .array(let items) = value { items } else { [] }
+    }
+
+    private static func elementID(_ value: JSONValue) -> String? {
+        if case .object(let fields) = value, case .string(let id) = fields["id"] { id } else { nil }
+    }
+
+    /// The other device's elements, less what this one removed since `base`, with what it added or
+    /// changed (its copy winning where both changed one).
+    static func byID(base: [JSONValue], local: [JSONValue], remote: [JSONValue]) -> [JSONValue] {
+        let baseByID = Dictionary(base.compactMap { v in elementID(v).map { ($0, v) } }) { a, _ in a }
+        let localByID = Dictionary(local.compactMap { v in elementID(v).map { ($0, v) } }) { a, _ in a }
+        let removedHere = Set(baseByID.keys).subtracting(localByID.keys)
+        var result: [JSONValue] = []
+        var seen = Set<String>()
+        for item in remote {
+            guard let id = elementID(item), !removedHere.contains(id), seen.insert(id).inserted else { continue }
+            if let mine = localByID[id], mine != baseByID[id] { result.append(mine) } else { result.append(item) }
+        }
+        for item in local {
+            guard let id = elementID(item), !seen.contains(id), baseByID[id] == nil || baseByID[id] != item else { continue }
+            // Added here, or changed here while the other device removed it: kept.
+            seen.insert(id)
+            result.append(item)
+        }
+        return result
     }
 
     /// Merges two orderings of a list. The other device's order stands unless only this one reordered;

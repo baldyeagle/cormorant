@@ -15,11 +15,14 @@ public struct Space: Identifiable, Hashable, Codable, Sendable {
     public var archivePolicyBeforeOff: ArchivePolicy?
     /// Set while the Space is archived: kept with its tabs, but out of switching.
     public var archivedAt: Date?
+    /// Settings set for this Space (see `SettingLevels.swift`).
+    public var settings: SettingValues
     public let createdAt: Date
 
     public init(id: UUID = UUID(), name: String, icon: SpaceIcon = .house, color: Swatch = .teal,
                 profileID: UUID = Profile.defaultID, archivePolicy: ArchivePolicy = .oneDay,
-                archivePolicyBeforeOff: ArchivePolicy? = nil, archivedAt: Date? = nil, createdAt: Date = .now) {
+                archivePolicyBeforeOff: ArchivePolicy? = nil, archivedAt: Date? = nil, settings: SettingValues = [:],
+                createdAt: Date = .now) {
         self.id = id
         self.name = name
         self.icon = icon
@@ -28,6 +31,7 @@ public struct Space: Identifiable, Hashable, Codable, Sendable {
         self.archivePolicy = archivePolicy
         self.archivePolicyBeforeOff = archivePolicyBeforeOff
         self.archivedAt = archivedAt
+        self.settings = settings
         self.createdAt = createdAt
     }
 
@@ -74,6 +78,12 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
     /// The folder the tab is in, of its own Space and of its kind (a pinned folder holds list pins). Nil
     /// when in none.
     public var folderID: UUID?
+    /// The live folder whose row opened it, and that row's item (a pull request's node ID): the tab is
+    /// that row's. Where the row is drawn (on this device, now) the tab shows as the row rather than
+    /// among the other tabs; anywhere else it's an ordinary tab. Nil for any other tab. See
+    /// `LiveFolders.swift`.
+    public var liveFolderID: UUID?
+    public var liveFolderItemID: String?
 
     public init(
         id: UUID = UUID(),
@@ -87,7 +97,9 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
         pinnedTitle: String? = nil,
         customTitle: String? = nil,
         pinPlace: PinPlace = .tile,
-        folderID: UUID? = nil
+        folderID: UUID? = nil,
+        liveFolderID: UUID? = nil,
+        liveFolderItemID: String? = nil
     ) {
         self.id = id
         self.spaceID = spaceID
@@ -101,7 +113,12 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
         self.customTitle = customTitle
         self.pinPlace = pinPlace
         self.folderID = folderID
+        self.liveFolderID = liveFolderID
+        self.liveFolderItemID = liveFolderItemID
     }
+
+    /// A live folder's row's tab (`liveFolderID`).
+    public var isInLiveFolder: Bool { liveFolderID != nil && liveFolderItemID != nil }
 
     /// Title to show in lists: the name Rename gave it, else the page title, else the host, else a
     /// placeholder.
@@ -165,8 +182,17 @@ extension Space {
             archivePolicy: (try? container.decodeIfPresent(ArchivePolicy.self, forKey: .archivePolicy)) ?? .oneDay,
             archivePolicyBeforeOff: (try? container.decodeIfPresent(ArchivePolicy.self, forKey: .archivePolicyBeforeOff)),
             archivedAt: try container.decodeIfPresent(Date.self, forKey: .archivedAt),
+            settings: Profile.settings(in: container, forKey: .settings),
             createdAt: try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast
         )
+    }
+}
+
+extension Profile {
+    /// A `settings` field, each value read on its own: one this build can't read costs only itself.
+    static func settings<Key: CodingKey>(in container: KeyedDecodingContainer<Key>, forKey key: Key) -> SettingValues {
+        ((try? container.decodeIfPresent([String: Lenient<SettingValue>].self, forKey: key)) ?? [:])
+            .compactMapValues(\.value)
     }
 }
 
@@ -186,7 +212,9 @@ extension Tab {
             pinnedTitle: try container.decodeIfPresent(String.self, forKey: .pinnedTitle),
             customTitle: try container.decodeIfPresent(String.self, forKey: .customTitle),
             pinPlace: (try? container.decodeIfPresent(PinPlace.self, forKey: .pinPlace)) ?? .tile,
-            folderID: try? container.decodeIfPresent(UUID.self, forKey: .folderID)
+            folderID: try? container.decodeIfPresent(UUID.self, forKey: .folderID),
+            liveFolderID: try? container.decodeIfPresent(UUID.self, forKey: .liveFolderID),
+            liveFolderItemID: try? container.decodeIfPresent(String.self, forKey: .liveFolderItemID)
         )
     }
 }

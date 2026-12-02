@@ -73,6 +73,7 @@ struct BrowserWindow: View {
                     // Away, its edge keeps pace with the page's.
                     .offset(x: isDocked ? 0 : 8 - commands.sidebarWidth)
                     .accessibilityHidden(!commands.showsSidebar)
+                    .environment(\.sidebarIsOnScreen, commands.showsSidebar)
                 if peekIsOut {
                     Sidebar(store: store, commands: commands, titleBarHeight: max(titleBar - 8, 28),
                             presentsSpaceEditor: peekHasButtons && !commands.showsSidebar, swipe: swipe)

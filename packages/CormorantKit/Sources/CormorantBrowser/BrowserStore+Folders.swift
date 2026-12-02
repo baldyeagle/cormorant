@@ -10,10 +10,18 @@ extension BrowserStore {
     public var pinnedList: [SidebarItem] { state.pinnedList(inSpace: state.activeSpaceID) }
 
     /// The active Space's other tabs and folders, as a list keeps them (`listedTabs`).
-    public var listedItems: [SidebarItem] { state.listedItems(inSpace: state.activeSpaceID) }
+    public var listedItems: [SidebarItem] { listedItems(inSpace: state.activeSpaceID) }
+
+    /// A Space's other tabs and folders, as a list keeps them, less the tabs a live folder's rows show
+    /// on this device (`tabsShownAsLiveFolderRows`).
+    public func listedItems(inSpace spaceID: UUID) -> [SidebarItem] {
+        state.listedItems(inSpace: spaceID, excluding: tabsShownAsLiveFolderRows())
+    }
 
     /// The active Space's other tabs and folders, most recently viewed first: the iPhone's cards.
-    public var unpinnedItems: [SidebarItem] { state.unpinnedItems(inSpace: state.activeSpaceID) }
+    public var unpinnedItems: [SidebarItem] {
+        state.unpinnedItems(inSpace: state.activeSpaceID, excluding: tabsShownAsLiveFolderRows())
+    }
 
     /// The tiles, then the pinned list: the iPhone's row of tiles.
     public var pinRow: [SidebarItem] { state.pinRow(inSpace: state.activeSpaceID) }

@@ -11,21 +11,46 @@ struct CormorantApp: App {
     var body: some Scene {
         Window("Cormorant", id: "browser") {
             BrowserWindow(store: delegate.store, commands: delegate.commands, platform: delegate.platform)
-                .task { await delegate.store.launch() }
+                .task {
+                    await delegate.store.launch()
+                    await delegate.didLaunch()
+                }
                 .onOpenURL { delegate.store.handle(openURL: $0) }
+                .environment(delegate.liveFolders)
+                .environment(delegate.settingsNavigation)
         }
         .defaultSize(width: 1280, height: 820)
         .windowStyle(.hiddenTitleBar)
         .commands { BrowserCommands(store: delegate.store, commands: delegate.commands) }
 
-        Settings { SettingsWindow(store: delegate.store) }
+        Settings {
+            SettingsWindow(store: delegate.store)
+                .environment(delegate.liveFolders)
+                .environment(delegate.settingsNavigation)
+        }
+
+        // Floats over the browser, where the code goes into GitHub's page.
+        Window("Sign In to GitHub", id: GitHubSignInView.windowID) {
+            GitHubSignInView(store: delegate.store)
+                .environment(delegate.liveFolders)
+        }
+        .windowResizability(.contentSize)
+        .windowLevel(.floating)
+        .defaultPosition(.center)
+        .restorationBehavior(.disabled)
+        // Opened from the sidebar and Settings, not the Window menu.
+        .commandsRemoved()
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let platform = MacBrowserPlatform()
     let commands = WindowCommands()
+    let settingsNavigation = SettingsNavigation()
     private(set) lazy var store = makeStore()
+    /// What the live folders hold on this Mac, refreshed while the app is active and one is on screen.
+    private(set) lazy var liveFolders = makeLiveFolders()
+    private var sleepObservers: [any NSObjectProtocol] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
@@ -33,12 +58,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         // CloudKit's silent pushes, for sync: no prompt, nothing shown.
         if store.canSync { NSApp.registerForRemoteNotifications() }
+        // Waking counts as becoming active (when the app is in front); going to sleep as going away.
+        let center = NSWorkspace.shared.notificationCenter
+        sleepObservers = [
+            center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { if NSApp.isActive { self?.liveFolders.appDidBecomeActive() } }
+            },
+            center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.liveFolders.appDidResignActive() }
+            },
+        ]
     }
 
     /// The store isn't told when the app goes inactive: a Mac app keeps running behind others, and
-    /// the store saves on its own until it quits.
+    /// the store saves on its own until it quits. Live folders stop refreshing behind other apps.
     func applicationDidBecomeActive(_ notification: Notification) {
         store.didBecomeActive()
+        liveFolders.appDidBecomeActive()
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        liveFolders.appDidResignActive()
+    }
+
+    /// Once the saved state is in.
+    func didLaunch() async {
+        #if DEBUG
+        await MacLiveFolderDemo.didLaunch(store: store, liveFolders: liveFolders)
+        #endif
+    }
+
+    private func makeLiveFolders() -> LiveFolders {
+        #if DEBUG
+        if let demo = MacLiveFolderDemo.liveFolders(store: store) { return demo }
+        #endif
+        return LiveFolders(store: store, policy: .mac)
     }
 
     func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {
@@ -61,8 +115,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// group's folder is found even without one, then can't be written. The other default folders are
     /// the sandbox container's.
     private func makeStore() -> BrowserStore {
-        BrowserStore(
-            stateStore: JSONBrowserStateStore(fileURL: .applicationSupportDirectory.appending(path: "browser-state.json")),
+        #if DEBUG
+        // The demo keeps everything of its own beside its state, away from the real app's (which a
+        // launch would prune to the demo's tabs: their histories, their icons), and never syncs.
+        if let demo = MacLiveFolderDemo.stateURL {
+            let folder = demo.deletingLastPathComponent()
+            let defaults = UserDefaults(suiteName: "dev.baldyeagle.cormorant.live-folders-demo") ?? .standard
+            return BrowserStore(
+                stateStore: JSONBrowserStateStore(fileURL: demo),
+                historyStore: TabHistoryStore(directory: folder.appending(path: "TabHistory", directoryHint: .isDirectory)),
+                blocking: BlockingService(usesFilterLists: false, cacheDirectory: folder.appending(path: "Blocking", directoryHint: .isDirectory),
+                                          defaults: defaults),
+                settings: AppSettings(defaults: defaults),
+                favicons: FaviconStore(directory: folder.appending(path: "Favicons", directoryHint: .isDirectory)),
+                browsingHistory: nil,
+                searchSuggestions: nil,
+                focusFilter: FocusFilterSettings(defaults: defaults, systemFilterSpace: nil),
+                inbox: nil,
+                spacesSummary: nil,
+                downloads: DownloadCenter(directory: folder.appending(path: "Downloads", directoryHint: .isDirectory), handoffs: []),
+                syncCloud: nil,
+                platform: platform
+            )
+        }
+        #endif
+        let stateURL = URL.applicationSupportDirectory.appending(path: "browser-state.json")
+        let syncs = CloudKitSyncCloud.isAvailable
+        return BrowserStore(
+            stateStore: JSONBrowserStateStore(fileURL: stateURL),
             blocking: BlockingService(cacheDirectory: .cachesDirectory.appending(path: "Blocking", directoryHint: .isDirectory),
                                       defaults: .standard),
             settings: AppSettings(defaults: .standard),
@@ -72,7 +152,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Passes, calendar files and models open from Finder like any download.
             downloads: DownloadCenter(handoffs: []),
             // Nil in a build with signing off (no iCloud entitlement): sync isn't offered there.
-            syncCloud: CloudKitSyncCloud.isAvailable ? CloudKitSyncCloud() : nil,
+            syncCloud: syncs ? CloudKitSyncCloud() : nil,
             syncFileURL: .applicationSupportDirectory.appending(path: "Sync/sync-state.json"),
             platform: platform
         )

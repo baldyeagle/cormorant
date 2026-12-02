@@ -67,6 +67,15 @@ struct SpaceBadge: View {
             SpaceBadgeImages.badge(space.icon, color: space.color, side: 16, size: CGSize(width: 16, height: 16))
         }
     }
+
+    /// For a pop-up button's items: a closed pop-up sets its image right against its title, so this
+    /// one carries room after it (`MenuImages.pickerGap`).
+    static func pickerImage(for space: Space) -> NSImage {
+        MenuImages.image(key: "picker/space/\(space.icon.rawValue)/\(space.color.rawValue)") {
+            SpaceBadgeImages.badge(space.icon, color: space.color, side: 16, size: CGSize(width: 16, height: 16))
+                .padding(.trailing, MenuImages.pickerGap)
+        }
+    }
 }
 
 /// Space badges, drawn once off screen and then shown pixel for pixel, a pixel wider or taller where
@@ -155,6 +164,7 @@ enum SpaceBadgeImages {
         guard let x = offset(columns), let y = offset(rows) else { return nil }
         return CGPoint(x: x, y: y)
     }
+
 }
 
 /// A profile's monogram: the first letter of its name, white on a circle of its color. Always a
@@ -179,15 +189,18 @@ struct ProfileMonogram: View {
     }
 }
 
-private enum MenuImages {
+enum MenuImages {
     private static var cache: [String: NSImage] = [:]
+    /// The room after a pop-up item's image, so its closed title sits as far from it as a menu's do.
+    static let pickerGap: CGFloat = 5
 
-    static func image(key: String, _ content: () -> some View) -> NSImage {
+    /// `template`: drawn in the menu's text color (a symbol), not its own colors (a badge).
+    static func image(key: String, template: Bool = false, _ content: () -> some View) -> NSImage {
         if let image = cache[key] { return image }
         let renderer = ImageRenderer(content: content())
         renderer.scale = 2
         guard let image = renderer.nsImage else { return NSImage() }
-        image.isTemplate = false
+        image.isTemplate = template
         cache[key] = image
         return image
     }

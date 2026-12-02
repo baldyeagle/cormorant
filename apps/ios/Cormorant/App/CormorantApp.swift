@@ -1,15 +1,20 @@
 import CormorantBrowser
 import CormorantCore
+import CormorantLiveFolders
 import CormorantSync
 import SwiftUI
 
 @main
 struct CormorantApp: App {
     @UIApplicationDelegateAdaptor private var delegate: AppDelegate
-    @State private var store = Self.makeStore()
+    @State private var store: BrowserStore
+    @State private var liveFolders: LiveFolders
     @State private var defaultBrowser = Self.makeDefaultBrowser()
 
     init() {
+        let store = Self.makeStore()
+        _store = State(initialValue: store)
+        _liveFolders = State(initialValue: Self.makeLiveFolders(store: store))
         #if DEBUG
         // Before any window: at launch the keyboard comes up with the search panel, and a probe that
         // started watching later would never see it.
@@ -40,8 +45,13 @@ struct CormorantApp: App {
             case .active:
                 defaultBrowser.didBecomeActive()
                 store.didBecomeActive()
-            case .inactive: store.didBecomeInactive()
-            case .background: store.didEnterBackground()
+                liveFolders.appDidBecomeActive()
+            case .inactive:
+                store.didBecomeInactive()
+                liveFolders.appDidResignActive()
+            case .background:
+                store.didEnterBackground()
+                liveFolders.appDidResignActive()
             @unknown default: break
             }
         }
@@ -53,9 +63,15 @@ struct CormorantApp: App {
             .overlay(alignment: .topLeading) { if Self.isUITesting { UITestingProbes() } }
             #endif
             .environment(store)
+            .environment(liveFolders)
             .environment(defaultBrowser)
             .task {
                 await store.launch()
+                #if DEBUG
+                if Self.isLiveFoldersDemo { await Self.setUpLiveFoldersDemo(store: store, liveFolders: liveFolders) }
+                #endif
+                // Becoming active may have come before the tabs, and with them the live folders, were loaded.
+                Task { await liveFolders.refreshAll(force: false) }
                 // CloudKit's silent pushes, for sync: no prompt, nothing shown.
                 guard store.canSync else { return }
                 delegate.syncFromPush = { [store] in await store.syncAndWait() }
@@ -163,6 +179,38 @@ struct CormorantApp: App {
             platform: IOSBrowserPlatform()
         )
     }
+
+    /// Live folders' rows, fetched on this device. Under tests nothing reaches GitHub, the Keychain or
+    /// the cache file; `-liveFoldersDemo` (with `-uiTesting`) answers like GitHub with made-up pull requests.
+    private static func makeLiveFolders(store: BrowserStore) -> LiveFolders {
+        #if DEBUG
+        if isLiveFoldersDemo { return .demo(store: store, policy: .iPhone) }
+        if isUITesting || isHostingTests {
+            return LiveFolders(store: store, tokens: MemoryGitHubTokenStore(), cacheURL: nil, policy: .iPhone)
+        }
+        #endif
+        return LiveFolders(store: store, policy: .iPhone)
+    }
+
+    #if DEBUG
+    /// `-liveFoldersDemo`, with `-uiTesting` only (it adds a live folder to the state): a signed-in
+    /// pretend GitHub (`DemoGitHubTransport`), for screenshots and the UI smoke test.
+    static let isLiveFoldersDemo = isUITesting && ProcessInfo.processInfo.arguments.contains("-liveFoldersDemo")
+
+    /// The Pull Requests folder in the active Space, showing the demo's five pull requests (one of
+    /// each kind), refreshed before the switcher can show it. With `-liveFoldersDemoTabs`, also tabs on
+    /// three real pull requests the folder doesn't hold, whose favicons show the checks dot.
+    private static func setUpLiveFoldersDemo(store: BrowserStore, liveFolders: LiveFolders) async {
+        if store.state.gitHubLiveFolder == nil, let folder = store.addGitHubLiveFolder(inSpace: store.state.activeSpaceID) {
+            var filters = GitHubPullRequestFilters.default
+            filters.repositories = ["octocat/cormorant"]
+            store.setGitHubFilters(folder.id, filters)
+        }
+        if ProcessInfo.processInfo.arguments.contains("-liveFoldersDemoTabs") { store.openLiveFolderDemoTabs() }
+        await liveFolders.refreshInstallations()
+        await liveFolders.refreshAll(force: true)
+    }
+    #endif
 
     private static func makeDefaultBrowser() -> DefaultBrowserStatus {
         #if DEBUG

@@ -12,8 +12,21 @@ public struct SyncSession: Codable, Sendable, Equatable {
     /// Names of cloud records this build can't read (a newer format, or damaged). They're left alone:
     /// never merged, never saved over.
     var unreadable: Set<String> = []
+    /// The record kinds the build that last fetched could read. A later build that reads more
+    /// (`SyncRecordID.Kind`) fetches everything again once, if some records were unreadable: the token
+    /// is past them, so an incremental fetch would never bring them.
+    var kinds: [String]?
 
     public init() {}
+
+    static var currentKinds: [String] { SyncRecordID.Kind.allCases.map(\.rawValue).sorted() }
+
+    /// Where the next fetch starts: nil (everything) when this build reads kinds the last fetch's
+    /// couldn't, and something was unreadable then.
+    var fetchToken: Data? {
+        if !unreadable.isEmpty, kinds != Self.currentKinds { return nil }
+        return token
+    }
 
     static let largestPayload = 900_000
 
@@ -71,6 +84,7 @@ public struct SyncSession: Codable, Sendable, Equatable {
         unreadable.subtract(readable)
         unreadable.formUnion(newlyUnreadable)
         token = changes.token
+        kinds = Self.currentKinds
         return ledger.receive(saves: saves, deletes: deletes, local: local)
     }
 

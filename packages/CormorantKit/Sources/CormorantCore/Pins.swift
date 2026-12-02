@@ -62,16 +62,17 @@ extension BrowserState {
         tabs.filter { $0.spaceID == spaceID && $0.isPinned }
     }
 
-    /// The Space's other tabs, most recently viewed first.
-    public func unpinnedTabs(inSpace spaceID: UUID) -> [Tab] {
-        tabs(inSpace: spaceID).filter { !$0.isPinned }
+    /// The Space's other tabs, most recently viewed first. `excluding`: tabs shown elsewhere (a live
+    /// folder's rows drawn on this device, `LiveFolders.tabsShownAsRows`).
+    public func unpinnedTabs(inSpace spaceID: UUID, excluding shownElsewhere: Set<UUID> = []) -> [Tab] {
+        tabs(inSpace: spaceID).filter { !$0.isPinned && !shownElsewhere.contains($0.id) }
     }
 
     /// The Space's other tabs in the order a list of them keeps (the Mac's sidebar): the newest first,
     /// a tab opened from a page under it (`openTab(under:)`). That's `tabs` last first, so tabs saved
     /// before there was a list are listed newest first.
-    public func listedTabs(inSpace spaceID: UUID) -> [Tab] {
-        tabs.filter { $0.spaceID == spaceID && !$0.isPinned }.reversed()
+    public func listedTabs(inSpace spaceID: UUID, excluding shownElsewhere: Set<UUID> = []) -> [Tab] {
+        tabs.filter { $0.spaceID == spaceID && !$0.isPinned && !shownElsewhere.contains($0.id) }.reversed()
     }
 
     /// Whether `pin(tabID:)` would pin the tab: a web page (http or https), not Incognito, not pinned yet.
@@ -102,6 +103,9 @@ extension BrowserState {
         tab.pinnedTitle = tab.title.isEmpty ? nil : tab.title
         tab.pinPlace = place
         tab.folderID = nil
+        // A live folder's row's tab, pinned, is a pin of its own: no longer the row's.
+        tab.liveFolderID = nil
+        tab.liveFolderItemID = nil
         tabs.append(tab)
         pruneFolders()
         return true

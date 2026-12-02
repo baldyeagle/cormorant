@@ -105,6 +105,7 @@ private struct SpacePage: View {
     let store: BrowserStore
     let commands: WindowCommands
     @State private var editor = SidebarEditor()
+    @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
         let isActive = spaceID == store.state.activeSpaceID
@@ -113,20 +114,26 @@ private struct SpacePage: View {
         let context = SidebarContext(store: store, editor: editor, shownTabID: composing ? nil : front?.id)
         let tiles = store.state.tilePins(inSpace: spaceID)
         let pinned = store.state.pinnedList(inSpace: spaceID)
-        let listed = store.state.listedItems(inSpace: spaceID)
+        let listed = store.listedItems(inSpace: spaceID)
+        // At the top of the pinned list, while the source's switch is on.
+        let live = store.state.liveFolders(inSpace: spaceID).filter(liveFolders.isEnabled)
+        let hasPinnedList = !pinned.isEmpty || !live.isEmpty
         VStack(alignment: .leading, spacing: 0) {
             HostField(store: store, commands: commands, tab: front, isActive: isActive)
             ScrollView {
                 VStack(spacing: 2) {
                     if !tiles.isEmpty {
                         TileGrid(tiles: tiles, context: context)
-                            .padding(.bottom, pinned.isEmpty ? 0 : 4)
-                        if !pinned.isEmpty { SidebarLine() }
+                            .padding(.bottom, hasPinnedList ? 4 : 0)
+                        if hasPinnedList { SidebarLine() }
+                    }
+                    ForEach(live) { folder in
+                        LiveFolderSection(folder: folder, context: context, isActivePage: isActive)
                     }
                     ForEach(pinned) { item in
                         SidebarItemRows(item: item, context: context)
                     }
-                    if !tiles.isEmpty || !pinned.isEmpty { SidebarLine() }
+                    if !tiles.isEmpty || hasPinnedList { SidebarLine() }
                     NewTabRow(store: store, isComposing: composing)
                     ForEach(listed) { item in
                         SidebarItemRows(item: item, context: context)
@@ -140,6 +147,10 @@ private struct SpacePage: View {
         }
         .padding(.horizontal, 10)
         .environment(\.spaceTint, (store.state.space(spaceID)?.color ?? .teal).color)
+        // The rows are tap gestures, which by default let the click that brings the window forward
+        // (from another app, or from another of this app's windows) only do that. As with the buttons
+        // around them, that first click also acts: picks the tab, opens the folder, edits the address.
+        .allowsWindowActivationEvents()
         .allowsHitTesting(isActive)
         .accessibilityHidden(!isActive)
     }
@@ -261,12 +272,14 @@ struct TabRow: View {
     let context: SidebarContext
     let indented: Bool
     @State private var hovering = false
+    @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
         let store = context.store
         let isActive = tab.id == context.shownTabID
         HStack(spacing: 9) {
             Favicon(url: tab.url, store: store)
+                .checksBadge(url: tab.url, side: 16)
             if context.editor.renaming == tab.id {
                 NameField(name: title) { store.rename(tab.id, to: $0) } done: { context.editor.renaming = nil }
             } else {
@@ -287,13 +300,14 @@ struct TabRow: View {
             }
         }
         .rowStyle(isActive: isActive, hovering: hovering)
-        .padding(.leading, indented ? 22 : 0)
+        .padding(.leading, indented ? SidebarRow.indent : 0)
         .onHover { hovering = $0 }
         .onTapGesture {
             guard context.editor.renaming != tab.id else { return }
             store.activate(tab.id)
         }
         .accessibilityElement(children: context.editor.renaming == tab.id ? .contain : .combine)
+        .accessibilityValue(LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url))?.label ?? "")
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .contextMenu { TabMenu(tab: tab, context: context) }
     }
@@ -405,9 +419,19 @@ struct IconButton: View {
     }
 }
 
+/// The sidebar's measures, shared by every kind of row so tabs, folders, tabs in folders and a live
+/// folder's pull requests line up.
+enum SidebarRow {
+    /// Every row's height: a tab, a folder, New Tab, and a live folder's two-line pull request.
+    static let height: CGFloat = 36
+    /// How far a folder's rows are set in under it.
+    static let indent: CGFloat = 22
+}
+
 extension View {
-    func rowStyle(isActive: Bool, hovering: Bool) -> some View {
-        modifier(RowStyle(isActive: isActive, hovering: hovering))
+    /// `height` nil: as tall as its content.
+    func rowStyle(isActive: Bool, hovering: Bool, height: CGFloat? = SidebarRow.height) -> some View {
+        modifier(RowStyle(isActive: isActive, hovering: hovering, height: height))
     }
 }
 
@@ -415,13 +439,14 @@ extension View {
 private struct RowStyle: ViewModifier {
     let isActive: Bool
     let hovering: Bool
+    let height: CGFloat?
     @Environment(\.colorScheme) private var colorScheme
 
     func body(content: Content) -> some View {
         content
             .font(.system(size: 13))
             .padding(.horizontal, 8)
-            .frame(height: 32)
+            .frame(height: height)
             .background(background, in: .rect(cornerRadius: 8))
             .shadow(color: isActive && colorScheme == .light ? .black.opacity(0.08) : .clear, radius: 1, y: 1)
             .contentShape(.rect)

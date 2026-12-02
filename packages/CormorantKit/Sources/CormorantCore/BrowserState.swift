@@ -9,7 +9,9 @@ public struct BrowserState: Codable, Sendable, Equatable {
     /// 4: deleted profiles whose website data is still to be erased (`profilesToErase`).
     /// 5: pinned tabs' page and names (`Tab.pinnedURL`, `pinnedTitle`, `customTitle`).
     /// 6: folders (`folders`, `Tab.folderID`, `ArchivedTab.folder`) and the pinned list (`Tab.pinPlace`).
-    public static let currentSchemaVersion = 6
+    /// 7: live folders (`liveFolders`) and settings at levels (`everywhereSettings`, `Space.settings`,
+    ///    `Profile.settings`).
+    public static let currentSchemaVersion = 7
 
     /// Schema version this value was decoded from (or `currentSchemaVersion` for new values), for
     /// migrations. Encoding always writes `currentSchemaVersion`.
@@ -24,6 +26,10 @@ public struct BrowserState: Codable, Sendable, Equatable {
     public internal(set) var tabs: [Tab]
     /// Change through the folder methods (`newFolder`, `addToFolder`, ...); see `Folders.swift`.
     public internal(set) var folders: [Folder]
+    /// Change through the live folder methods (`addLiveFolder`, ...); see `LiveFolders.swift`.
+    public internal(set) var liveFolders: [LiveFolder]
+    /// Settings set for everywhere (see `SettingLevels.swift`). Synced.
+    public var everywhereSettings: SettingValues
     public internal(set) var archived: [ArchivedTab]
     /// Never an archived Space. Change with `switchToSpace` (or `activate`, `restore`). Incognito
     /// (`Space.incognitoID`) only while it has tabs.
@@ -45,13 +51,16 @@ public struct BrowserState: Codable, Sendable, Equatable {
 
     /// Missing Home or default profile are added (see `normalize()`).
     public init(spaces: [Space] = [.default], profiles: [Profile] = [.default], tabs: [Tab] = [],
-                folders: [Folder] = [], archived: [ArchivedTab] = [], activeSpaceID: UUID = Space.defaultID,
+                folders: [Folder] = [], liveFolders: [LiveFolder] = [], everywhereSettings: SettingValues = [:],
+                archived: [ArchivedTab] = [], activeSpaceID: UUID = Space.defaultID,
                 activeTabID: UUID? = nil, profilesToErase: [UUID] = []) {
         self.schemaVersion = Self.currentSchemaVersion
         self.spaces = spaces
         self.profiles = profiles
         self.tabs = tabs
         self.folders = folders
+        self.liveFolders = liveFolders
+        self.everywhereSettings = everywhereSettings
         self.archived = archived
         self.activeSpaceID = activeSpaceID
         self.activeTabID = activeTabID
@@ -60,7 +69,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, spaces, profiles, tabs, folders, archived, activeSpaceID, activeTabID, profilesToErase
+        case schemaVersion, spaces, profiles, tabs, folders, liveFolders, everywhereSettings, archived, activeSpaceID
+        case activeTabID, profilesToErase
     }
 
     /// Missing fields take defaults (files from before `schemaVersion` existed are version 1), then
@@ -73,6 +83,12 @@ public struct BrowserState: Codable, Sendable, Equatable {
         tabs = try container.decodeIfPresent([Tab].self, forKey: .tabs) ?? []
         // A folder this build can't read costs the folders, not the file: their tabs stay, out of them.
         folders = (try? container.decodeIfPresent([Folder].self, forKey: .folders)) ?? []
+        // Each live folder and setting read on its own: one this build can't read costs only itself.
+        liveFolders = ((try? container.decodeIfPresent([Lenient<LiveFolder>].self, forKey: .liveFolders)) ?? [])
+            .compactMap(\.value)
+        everywhereSettings = ((try? container.decodeIfPresent([String: Lenient<SettingValue>].self,
+                                                               forKey: .everywhereSettings)) ?? [:])
+            .compactMapValues(\.value)
         archived = try container.decodeIfPresent([ArchivedTab].self, forKey: .archived) ?? []
         activeSpaceID = try container.decodeIfPresent(UUID.self, forKey: .activeSpaceID) ?? Space.defaultID
         activeTabID = try container.decodeIfPresent(UUID.self, forKey: .activeTabID)
@@ -92,6 +108,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
         try container.encode(state.profiles, forKey: .profiles)
         try container.encode(state.tabs, forKey: .tabs)
         if !state.folders.isEmpty { try container.encode(state.folders, forKey: .folders) }
+        if !state.liveFolders.isEmpty { try container.encode(state.liveFolders, forKey: .liveFolders) }
+        if !state.everywhereSettings.isEmpty { try container.encode(state.everywhereSettings, forKey: .everywhereSettings) }
         try container.encode(state.archived, forKey: .archived)
         try container.encode(state.activeSpaceID, forKey: .activeSpaceID)
         try container.encodeIfPresent(state.activeTabID, forKey: .activeTabID)
@@ -110,6 +128,13 @@ public struct BrowserState: Codable, Sendable, Equatable {
             (day, groups[day]!.sorted { $0.archivedAt > $1.archivedAt })
         }
     }
+}
+
+/// Decodes a value, or nil when it can't be read, so one element of a list costs only itself.
+struct Lenient<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: any Decoder) throws { value = try? Value(from: decoder) }
 }
 
 /// Thrown by `BrowserStateStore.load()` when a file exists but cannot be decoded. The store moves

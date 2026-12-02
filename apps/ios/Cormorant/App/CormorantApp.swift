@@ -198,13 +198,15 @@ struct CormorantApp: App {
     static let isLiveFoldersDemo = isUITesting && ProcessInfo.processInfo.arguments.contains("-liveFoldersDemo")
 
     /// The Pull Requests folder in the active Space, showing the demo's five pull requests (one of
-    /// each kind), refreshed before the switcher can show it.
+    /// each kind), refreshed before the switcher can show it. With `-liveFoldersDemoTabs`, also tabs on
+    /// three real pull requests the folder doesn't hold, whose favicons show the checks dot.
     private static func setUpLiveFoldersDemo(store: BrowserStore, liveFolders: LiveFolders) async {
         if store.state.gitHubLiveFolder == nil, let folder = store.addGitHubLiveFolder(inSpace: store.state.activeSpaceID) {
             var filters = GitHubPullRequestFilters.default
             filters.repositories = ["octocat/cormorant"]
             store.setGitHubFilters(folder.id, filters)
         }
+        if ProcessInfo.processInfo.arguments.contains("-liveFoldersDemoTabs") { store.openLiveFolderDemoTabs() }
         await liveFolders.refreshInstallations()
         await liveFolders.refreshAll(force: true)
     }

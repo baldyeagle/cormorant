@@ -291,4 +291,62 @@ import Testing
         #expect(await error(.ok(#"{"data":null,"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}"#))
             == .rateLimited(resetAt: nil))
     }
+
+    // MARK: Open tabs' pull requests
+
+    private func references(_ numbers: [Int]) -> [GitHubPullRequestReference] {
+        numbers.compactMap { GitHubPullRequestReference(owner: "octo", name: "app", number: $0) }
+    }
+
+    @Test func tabsPullRequestsRideAlongInTheSameRequest() async throws {
+        let transport = FakeTransport([.ok(body(["", ""]))])
+        _ = try await GitHubClient(transport: transport).pullRequests(for: filters, checking: references([7, 8]), token: "tok")
+        #expect(transport.requests.count == 1)
+        let request = try #require(transport.requests.first)
+        let query = try #require(request.jsonBody["query"] as? String)
+        #expect(query.contains("$o0: String!, $n0: String!, $p0: Int!"))
+        #expect(query.contains("c0: repository(owner: $o0, name: $n0) { pullRequest(number: $p0) { statusCheckRollup { state } } }"))
+        #expect(query.contains("c1: repository(owner: $o1, name: $n1)"))
+        #expect(!query.contains("c2:"))
+        let variables = request.jsonBody["variables"] as? [String: Any] ?? [:]
+        #expect(variables["o1"] as? String == "octo")
+        #expect(variables["n1"] as? String == "app")
+        #expect(variables["p1"] as? Int == 8)
+    }
+
+    @Test func noMoreLookupsThanTheLimitEachOnce() async throws {
+        let transport = FakeTransport([.ok(body(["", ""]))])
+        let asked = references([1, 1] + Array(2...20))
+        _ = try await GitHubClient(transport: transport).pullRequests(for: filters, checking: asked, token: "tok")
+        let variables = try #require(transport.requests.first).jsonBody["variables"] as? [String: Any] ?? [:]
+        let numbers = variables.filter { $0.key.hasPrefix("p") }.compactMap { $0.value as? Int }.sorted()
+        #expect(numbers == Array(1...GitHubTabChecks.limit))
+    }
+
+    @Test func lookupsAloneSendNothing() async throws {
+        let transport = FakeTransport([])
+        _ = try await GitHubClient(transport: transport).pullRequests(for: GitHubPullRequestFilters(), checking: references([1]),
+                                                                      token: "tok")
+        #expect(transport.requests.isEmpty)
+    }
+
+    @Test func eachLookupIsReadOnItsOwn() async throws {
+        let lookups = [
+            #""c0":{"pullRequest":{"statusCheckRollup":{"state":"FAILURE"}}}"#,
+            #""c1":{"pullRequest":{"statusCheckRollup":null}}"#,
+            #""c2":null"#,
+            #""c3":{"pullRequest":null}"#,
+            #""c4":{"pullRequest":{"statusCheckRollup":{"state":"SOMETHING_NEW"}}}"#,
+            #""c5":{"pullRequest":{"statusCheckRollup":{"state":"PENDING"}}}"#,
+        ].joined(separator: ",")
+        let mine = pullRequest("PR_a", number: 1, updated: "2026-12-01T10:00:00Z")
+        var answer = body([mine, ""], errors: #"[{"type":"NOT_FOUND","path":["c2"],"message":"Could not resolve to a Repository"}]"#)
+        answer = answer.replacingOccurrences(of: #""s0":"#, with: lookups + #","s0":"#)
+        let asked = references([11, 12, 13, 14, 15, 16])
+        let results = try await GitHubClient(transport: FakeTransport([.ok(answer)]))
+            .pullRequests(for: filters, checking: asked, token: "tok")
+        #expect(results.pullRequests.map(\.id) == ["PR_a"], "the folder's own list is untouched")
+        #expect(results.lookedUp == [asked[0], asked[1], asked[4], asked[5]])
+        #expect(results.checks == [asked[0]: .failure, asked[5]: .pending])
+    }
 }

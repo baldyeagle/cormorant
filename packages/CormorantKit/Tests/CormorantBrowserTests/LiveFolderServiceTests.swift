@@ -8,7 +8,17 @@ import Testing
 /// Answers GitHub's endpoints from a script; keeps what was asked.
 private final class ScriptedGitHub: HTTPTransport {
     /// What GraphQL answers next: a body (200), or a status with headers.
-    enum Answer { case body(String), status(Int, [String: String]) }
+    enum Answer {
+        case body(String), status(Int, [String: String])
+        /// A 200 with a body and headers.
+        case headers(String, [String: String])
+
+        /// `answer`'s body, with headers.
+        static func withHeaders(_ answer: Answer, _ headers: [String: String]) -> Answer {
+            guard case .body(let body) = answer else { preconditionFailure("headers go with a body") }
+            return .headers(body, headers)
+        }
+    }
     private let state = Mutex<(graphQL: [Answer], requests: [URLRequest])>(([], []))
     /// Runs while a GraphQL request is out, before its answer comes back: something happening meanwhile.
     let meanwhile = Mutex<(@Sendable () async -> Void)?>(nil)
@@ -16,6 +26,14 @@ private final class ScriptedGitHub: HTTPTransport {
     func answerGraphQL(_ answers: Answer...) { state.withLock { $0.graphQL += answers } }
     func whileWaiting(_ action: @escaping @Sendable () async -> Void) { meanwhile.withLock { $0 = action } }
     var graphQLRequests: Int { state.withLock { $0.requests.filter { $0.url == GitHubClient.endpoint }.count } }
+    /// The pull request numbers the last GraphQL request looked up, in order.
+    var lastLookups: [Int] {
+        let request = state.withLock { $0.requests.last { $0.url == GitHubClient.endpoint } }
+        let body = request?.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        let variables = body?["variables"] as? [String: Any] ?? [:]
+        return variables.filter { $0.key.hasPrefix("p") }.sorted { Int($0.key.dropFirst())! < Int($1.key.dropFirst())! }
+            .compactMap { $0.value as? Int }
+    }
 
     func data(for request: URLRequest) async throws -> (Data, URLResponse) {
         let url = request.url!
@@ -43,6 +61,8 @@ private final class ScriptedGitHub: HTTPTransport {
             return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: [:])!)
         case .status(let status, let headers):
             return (Data("{}".utf8), HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!)
+        case .headers(let body, let headers):
+            return (Data(body.utf8), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!)
         }
     }
 }
@@ -56,10 +76,19 @@ private func pullRequest(_ id: String, head: String = "sha1", checks: String = "
     """
 }
 
-/// The default folder's answer: created by me (`mine`), then waiting on my review (`review`).
-private func answer(mine: [String], review: [String] = [], remaining: Int = 4000) -> ScriptedGitHub.Answer {
-    .body("""
-        {"data":{"viewer":{"login":"octocat"},"rateLimit":{"remaining":\(remaining),"resetAt":"2026-12-01T20:00:00Z"},\
+/// The default folder's answer: created by me (`mine`), then waiting on my review (`review`); and the
+/// lookups for tabs' pull requests, by alias (`c0`, …): a state, "none" for no checks, nil for not found.
+private func answer(mine: [String], review: [String] = [], remaining: Int = 4000, lookups: [String?] = []) -> ScriptedGitHub.Answer {
+    let lookups = lookups.enumerated().map { index, state in
+        let value = switch state {
+        case nil: "null"
+        case "none": #"{"pullRequest":{"statusCheckRollup":null}}"#
+        case let state?: #"{"pullRequest":{"statusCheckRollup":{"state":"\#(state)"}}}"#
+        }
+        return #""c\#(index)":\#(value),"#
+    }.joined()
+    return .body("""
+        {"data":{"viewer":{"login":"octocat"},"rateLimit":{"remaining":\(remaining),"resetAt":"2026-12-01T20:00:00Z"},\(lookups)\
         "s0":{"issueCount":\(mine.count),"nodes":[\(mine.joined(separator: ","))]},\
         "s1":{"issueCount":\(review.count),"nodes":[\(review.joined(separator: ","))]}}}
         """)
@@ -390,6 +419,215 @@ struct LiveFolderServiceTests {
         rig.store.setGitHubFilters(folder.id, GitHubPullRequestFilters(owners: [GitHubOwner(login: "octocat", isOrganization: false)]))
         await demo.refresh(folder.id, force: true)
         #expect(demo.rows(try #require(rig.store.state.liveFolder(folder.id))).contains { $0.authorIsBot && $0.reviewDecision == .approved })
+    }
+
+    // MARK: Pull request tabs' checks
+
+    private func openTab(_ url: String, in rig: Rig, viewed: TimeInterval) -> Tab {
+        var tab: Tab!
+        rig.store.changeState {
+            tab = $0.openTab(url: URL(string: url), activate: false, now: rig.clock.now.addingTimeInterval(viewed))
+        }
+        return tab
+    }
+
+    @Test func aPullRequestTabShowsItsRowsChecksOrALookupsFromTheFoldersOwnRequest() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let inFolder = URL(string: "https://github.com/octo/app/pull/1/files")!
+        let other = URL(string: "https://github.com/octo/app/pull/2")!
+        _ = openTab(inFolder.absoluteString, in: rig, viewed: 0)
+        let otherTab = openTab(other.absoluteString, in: rig, viewed: 10)
+        _ = openTab("https://github.com/octo/app/pull/2/checks", in: rig, viewed: 5)
+        #expect(rig.folders.checks(forTabAt: other) == nil, "nothing until a refresh")
+
+        // Before the folder holds anything, every pull request tab is looked up, the last viewed first.
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a", checks: "FAILURE")], lookups: ["PENDING", "SUCCESS"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.graphQLRequests == 1)
+        #expect(rig.github.lastLookups == [2, 1])
+        #expect(rig.folders.checks(forTabAt: other) == .pending)
+        #expect(rig.folders.checks(forTabAt: inFolder) == .failure, "the folder's row, not the lookup")
+        #expect(rig.folders.checks(forTabAt: URL(string: "https://github.com/octo/app/pull/3")) == nil)
+        #expect(rig.folders.checks(forTabAt: URL(string: "https://example.com/")) == nil)
+
+        // The folder holds #1 now: only #2 is looked up. Answered with no checks: no dot.
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a", checks: "SUCCESS")], lookups: ["none"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups == [2])
+        #expect(rig.folders.checks(forTabAt: other) == nil)
+        #expect(rig.folders.checks(forTabAt: inFolder) == .success)
+
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")], lookups: ["ERROR"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.checks(forTabAt: other) == .error)
+
+        // A refresh that fails keeps every dot, until the news is over 15 minutes old.
+        rig.github.answerGraphQL(.status(502, [:]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.checks(forTabAt: other) == .error)
+        rig.advance(16 * 60)
+        #expect(rig.folders.checks(forTabAt: other) == nil, "old news")
+        #expect(rig.folders.checks(forTabAt: inFolder) == nil)
+        rig.advance(-16 * 60)
+
+        // Closed: no longer looked up, nor shown.
+        for tab in rig.store.state.tabs where tab.url?.host() == "github.com" {
+            rig.store.changeState { $0.close(tabID: tab.id) }
+        }
+        #expect(!rig.store.state.tabs.contains { $0.id == otherTab.id })
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups.isEmpty)
+        #expect(rig.folders.tabChecks.isEmpty)
+        #expect(rig.github.graphQLRequests == 5, "one request per refresh, never one of its own")
+    }
+
+    @Test func aLookupGitHubDoesntAnswerLosesItsDotAndIsntAskedAgainUntilTheSignInChanges() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let gone = URL(string: "https://github.com/octo/app/pull/2")!
+        _ = openTab(gone.absoluteString, in: rig, viewed: 10)
+        _ = openTab("https://github.com/octo/app/pull/3", in: rig, viewed: 0)
+        rig.github.answerGraphQL(answer(mine: [], lookups: ["FAILURE", "SUCCESS"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.checks(forTabAt: gone) == .failure)
+
+        // Not found (deleted, or no longer readable by this account).
+        rig.github.answerGraphQL(answer(mine: [], lookups: [nil, "SUCCESS"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.checks(forTabAt: gone) == nil)
+        rig.github.answerGraphQL(answer(mine: []))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups == [3])
+
+        // Signed out elsewhere (iCloud Keychain): the dots go; signed in again: it's asked about again.
+        try rig.tokens.delete(ifStill: nil)
+        rig.folders.appDidBecomeActive()
+        rig.folders.appDidResignActive()
+        #expect(rig.folders.tabChecks.isEmpty)
+        try rig.tokens.save(GitHubToken(accessToken: "ghu_other"))
+        rig.github.answerGraphQL(answer(mine: [], lookups: ["PENDING", "SUCCESS"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups == [2, 3])
+        #expect(rig.folders.checks(forTabAt: gone) == .pending)
+    }
+
+    @Test func aPullRequestThatLeavesTheFolderKeepsItsDotUntilItsLookedUp() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let url = URL(string: "https://github.com/octo/app/pull/1")!
+        _ = openTab(url.absoluteString, in: rig, viewed: 0)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a", checks: "PENDING")], lookups: ["PENDING"]))
+        await rig.folders.refresh(folder.id, force: true)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a", checks: "FAILURE")]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups.isEmpty, "the folder holds it")
+        #expect(rig.folders.checks(forTabAt: url) == .failure)
+
+        rig.github.answerGraphQL(answer(mine: []))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.checks(forTabAt: url) == .failure, "its row's last checks")
+        rig.github.answerGraphQL(answer(mine: [], lookups: ["SUCCESS"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups == [1])
+        #expect(rig.folders.checks(forTabAt: url) == .success)
+    }
+
+    @Test func singleSignOnLeavingOutATabsLookupDoesntMarkTheFolder() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        _ = openTab("https://github.com/saml-org/app/pull/5", in: rig, viewed: 0)
+        let partial = ScriptedGitHub.Answer.withHeaders(answer(mine: [pullRequest("PR_a")], lookups: [nil]),
+                                                    ["X-GitHub-SSO": "partial-results; organizations=1"])
+        rig.github.answerGraphQL(partial)
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(!rig.folders.status(folder.id).hidesSingleSignOnOrganizations, "it may be the lookup's")
+        #expect(rig.folders.status(folder.id).pullRequests.map(\.id) == ["PR_a"])
+
+        // Not looked up again; the header now can only be about the folder's searches.
+        rig.github.answerGraphQL(.withHeaders(answer(mine: [pullRequest("PR_a")]), ["X-GitHub-SSO": "partial-results; organizations=1"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups.isEmpty)
+        #expect(rig.folders.status(folder.id).hidesSingleSignOnOrganizations)
+    }
+
+    @Test func aCacheFromBeforeTabDotsStillLoads() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.cacheWritten()
+        let file = rig.directory.appending(path: "live.json")
+        var cache = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+        #expect(cache.removeValue(forKey: "tabChecks") != nil)
+        try JSONSerialization.data(withJSONObject: cache).write(to: file)
+        #expect(rig.make().rows(folder).map(\.id) == ["PR_a"])
+    }
+
+    @Test func noDotWithoutAnEnabledFolderOrASignIn() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let url = URL(string: "https://github.com/octo/app/pull/2")!
+        _ = openTab(url.absoluteString, in: rig, viewed: 0)
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [], lookups: ["FAILURE"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.checks(forTabAt: url) == .failure)
+
+        rig.store.set(Settings.gitHubLiveFolders, to: false, at: .everywhere)
+        #expect(rig.folders.checks(forTabAt: url) == nil, "GitHub's switch off")
+        rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .everywhere)
+        #expect(rig.folders.checks(forTabAt: url) == .failure)
+
+        rig.store.deleteLiveFolder(folder.id)
+        #expect(rig.folders.checks(forTabAt: url) == nil, "no live folder")
+        rig.store.addGitHubLiveFolder(inSpace: Space.defaultID)
+        rig.folders.signOut()
+        #expect(rig.folders.checks(forTabAt: url) == nil, "signed out")
+        #expect(rig.folders.tabChecks.isEmpty)
+        #expect(rig.github.graphQLRequests == 1)
+    }
+
+    @Test func anIncognitoTabIsNeverLookedUp() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.store.changeState { $0.openIncognitoTab(url: URL(string: "https://github.com/octo/app/pull/2"), activate: false) }
+        #expect(rig.store.state.tabs.contains { $0.isIncognito })
+        rig.github.answerGraphQL(answer(mine: []))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.graphQLRequests == 1)
+        #expect(rig.github.lastLookups.isEmpty)
+    }
+
+    @Test func aRelaunchShowsTheLastDotsAtOnce() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let url = URL(string: "https://github.com/octo/app/pull/2")!
+        _ = openTab(url.absoluteString, in: rig, viewed: 0)
+        rig.github.answerGraphQL(answer(mine: [], lookups: ["PENDING"]))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.cacheWritten()
+        #expect(rig.make().checks(forTabAt: url) == .pending)
+    }
+
+    @Test func theDemoGitHubAnswersTabsLookups() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        for (index, url) in DemoGitHubTransport.tabPullRequests.enumerated() {
+            _ = openTab(url.absoluteString, in: rig, viewed: TimeInterval(index))
+        }
+        let demo = LiveFolders.demo(store: rig.store, policy: .mac)
+        await demo.refresh(folder.id, force: true)
+        #expect(DemoGitHubTransport.tabPullRequests.map { demo.checks(forTabAt: $0) } == [.pending, .failure, .success])
     }
 
     private func until(_ condition: () -> Bool) async throws {

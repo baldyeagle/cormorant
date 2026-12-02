@@ -147,6 +147,10 @@ private struct SpacePage: View {
         }
         .padding(.horizontal, 10)
         .environment(\.spaceTint, (store.state.space(spaceID)?.color ?? .teal).color)
+        // The rows are tap gestures, which by default let the click that brings the window forward
+        // (from another app, or from another of this app's windows) only do that. As with the buttons
+        // around them, that first click also acts: picks the tab, opens the folder, edits the address.
+        .allowsWindowActivationEvents()
         .allowsHitTesting(isActive)
         .accessibilityHidden(!isActive)
     }
@@ -268,12 +272,14 @@ struct TabRow: View {
     let context: SidebarContext
     let indented: Bool
     @State private var hovering = false
+    @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
         let store = context.store
         let isActive = tab.id == context.shownTabID
         HStack(spacing: 9) {
             Favicon(url: tab.url, store: store)
+                .checksBadge(url: tab.url, side: 16)
             if context.editor.renaming == tab.id {
                 NameField(name: title) { store.rename(tab.id, to: $0) } done: { context.editor.renaming = nil }
             } else {
@@ -301,6 +307,7 @@ struct TabRow: View {
             store.activate(tab.id)
         }
         .accessibilityElement(children: context.editor.renaming == tab.id ? .contain : .combine)
+        .accessibilityValue(LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url))?.label ?? "")
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .contextMenu { TabMenu(tab: tab, context: context) }
     }

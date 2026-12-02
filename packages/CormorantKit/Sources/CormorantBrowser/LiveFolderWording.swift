@@ -77,8 +77,12 @@ public nonisolated enum LiveFolderWording {
         }
     }
 
-    public static func checksMark(_ pullRequest: GitHubPullRequest) -> ChecksMark? {
-        switch pullRequest.checks {
+    public static func checksMark(_ pullRequest: GitHubPullRequest) -> ChecksMark? { checksMark(pullRequest.checks) }
+
+    /// The mark for checks standing so: also the dot on a pull request tab's favicon
+    /// (`LiveFolders.checks(forTabAt:)`).
+    public static func checksMark(_ checks: GitHubPullRequest.Checks?) -> ChecksMark? {
+        switch checks {
         case .success: .passed
         case .pending, .expected: .running
         case .failure, .error: .failed

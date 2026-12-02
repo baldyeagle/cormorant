@@ -24,6 +24,7 @@ struct PinTile: View {
         let look = isActive ? favicons.look(for: url) : nil
         VStack(spacing: 6) {
             FaviconView(favicons: favicons, url: url, host: url?.displayHost ?? "", side: side * 0.46, whitensDarkGlyphs: true)
+                .checksBadge(url: tab.url, side: side * 0.46)
                 .frame(width: side, height: side)
                 .background {
                     ZStack {
@@ -75,10 +76,12 @@ struct PinTile: View {
 
 extension CormorantCore.Tab {
     /// What VoiceOver says of a pin besides its name.
-    func pinAccessibilityValue(isActive: Bool) -> String {
+    /// `checks`: the dot on its favicon, when it's on a pull request (`ChecksBadge`).
+    func pinAccessibilityValue(isActive: Bool, checks: LiveFolderWording.ChecksMark? = nil) -> String {
         var parts = ["Pinned"]
         if isActive { parts.append("on screen") }
         if isAwayFromPin { parts.append("away from its pinned page") }
+        if let checks { parts.append(checks.label) }
         return parts.joined(separator: ", ")
     }
 }
@@ -220,7 +223,8 @@ struct PinnedRow: View {
             return withAnimation(.snappy(duration: 0.25)) { move(id, onto: tab) }
         }
         .accessibilityLabel(tab.pinName)
-        .accessibilityValue(tab.pinAccessibilityValue(isActive: isActive))
+        .accessibilityValue(tab.pinAccessibilityValue(
+            isActive: isActive, checks: LiveFolderWording.checksMark(liveFolderService.checks(forTabAt: tab.url))))
         .accessibilityHint("Opens this pinned tab")
         .accessibilityIdentifier("PinnedTab")
         .accessibilityActions {
@@ -303,6 +307,7 @@ struct PinnedRow: View {
 /// to go to it.
 struct PinGrid: View {
     @Environment(BrowserStore.self) private var store
+    @Environment(LiveFolders.self) private var liveFolders: LiveFolders?
     let pins: [CormorantCore.Tab]
     let onOpen: (CormorantCore.Tab) -> Void
 
@@ -318,7 +323,8 @@ struct PinGrid: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(tab.pinName)
-                .accessibilityValue(tab.pinAccessibilityValue(isActive: isActive))
+                .accessibilityValue(tab.pinAccessibilityValue(
+                    isActive: isActive, checks: LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: tab.url))))
                 .accessibilityHint("Goes to this pinned tab")
                 .accessibilityIdentifier("PinGridTab")
             }

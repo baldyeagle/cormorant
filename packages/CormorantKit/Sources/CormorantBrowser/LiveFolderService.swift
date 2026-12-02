@@ -14,6 +14,11 @@ import Observation
 // panel is open); and when the app becomes active, the Mac wakes, or a folder comes on screen, if the
 // list is over a minute old. Never while GitHub's allowance is nearly spent, until it resets. A failed
 // refresh keeps the last list.
+//
+// Tabs on a GitHub pull request show how its checks stand (a dot on the favicon): from the live
+// folder's row when it holds that pull request, else from a lookup that rides along in the folder's
+// refresh (the most recently viewed tabs', `GitHubTabChecks.limit` at most). Never a request of their
+// own: no live folder on, or no sign-in, no dots.
 
 /// Why the last refresh didn't bring a list, as the UI says it.
 public enum LiveFolderProblem: Hashable, Codable, Sendable {
@@ -112,6 +117,13 @@ public final class LiveFolders {
     public private(set) var signIn: GitHubSignIn?
     public private(set) var statuses: [UUID: LiveFolderStatus] = [:]
     public private(set) var refreshing: Set<UUID> = []
+    /// How the checks stand on the pull requests open tabs are on that no live folder holds, as of the
+    /// last refresh that looked them up (`GitHubTabChecks`).
+    public private(set) var tabChecks: [GitHubPullRequestReference: GitHubPullRequest.Checks] = [:]
+    /// Pull requests GitHub didn't answer for in an answer that worked (not found, or not shown to this
+    /// account, single sign-on included): not asked about again until the sign-in changes or the app
+    /// relaunches, so one can't keep a folder's answer marked as missing an organization's.
+    @ObservationIgnored private var unanswerable = Set<GitHubPullRequestReference>()
 
     public var isSignedIn: Bool { login != nil }
 
@@ -204,11 +216,39 @@ public final class LiveFolders {
         }
     }
 
+    /// How the checks stand on the pull request a tab's page is on (a dot on its favicon): nil for any
+    /// other page, one with no checks, with no live folder on or no GitHub sign-in here, or once no
+    /// folder has refreshed in 15 minutes (the dot would be old news; the folder's header says so).
+    /// `at`: now, for a view that asks again as time passes.
+    public func checks(forTabAt url: URL?, at date: Date? = nil) -> GitHubPullRequest.Checks? {
+        // Reads nothing observed for any other page, so a refresh never redraws its tab.
+        guard GitHubPullRequestReference(url: url) != nil, isSignedIn else { return nil }
+        let folders = store.state.liveFolders.filter(isEnabled)
+        guard folders.contains(where: { !isOld($0.id, at: date) && status($0.id).lastSuccessAt != nil }) else { return nil }
+        return GitHubTabChecks.checks(for: url, pullRequests: folders.flatMap { status($0.id).pullRequests },
+                                      lookedUp: tabChecks)
+    }
+
+    /// The pull requests the folder's refresh looks up for tabs (`GitHubTabChecks.lookups`); nil for
+    /// any folder but the first enabled one, whose refresh alone carries them.
+    func tabLookups(carriedBy folderID: UUID) -> [GitHubPullRequestReference]? {
+        let folders = store.state.liveFolders.filter(isEnabled)
+        guard folders.first?.id == folderID else { return nil }
+        let known = Set(folders.flatMap { status($0.id).pullRequests.compactMap(\.reference) })
+        return GitHubTabChecks.lookups(tabs: store.state.tabs, known: known.union(unanswerable))
+    }
+
+    /// Forgets what tabs' lookups found: the sign-in went or changed.
+    private func forgetTabChecks() {
+        tabChecks = [:]
+        unanswerable = []
+    }
+
     /// The last good refresh is over 15 minutes old (or there never was one): the folder's header says
     /// how old.
-    public func isOld(_ folderID: UUID) -> Bool {
+    public func isOld(_ folderID: UUID, at date: Date? = nil) -> Bool {
         guard let last = status(folderID).lastSuccessAt else { return statuses[folderID]?.lastAttemptAt != nil }
-        return now().timeIntervalSince(last) > 15 * 60
+        return (date ?? now()).timeIntervalSince(last) > 15 * 60
     }
 
     static func hides(_ hidden: HiddenPullRequest, _ pullRequest: GitHubPullRequest, now: Date) -> Bool {
@@ -251,6 +291,7 @@ public final class LiveFolders {
                 }
                 signIn = nil
                 login = ""
+                forgetTabChecks()
                 await refreshInstallations()
                 await refreshAll(force: true)
             } catch is CancellationError {
@@ -276,6 +317,7 @@ public final class LiveFolders {
         login = nil
         installations = []
         statuses = [:]
+        forgetTabChecks()
         saveCache()
     }
 
@@ -302,6 +344,10 @@ public final class LiveFolders {
         // iCloud Keychain may have brought (or taken) a sign-in since.
         let hasToken = currentToken() != nil
         if hasToken, login == nil { login = "" } else if !hasToken, login != nil { login = nil }
+        if !hasToken, !tabChecks.isEmpty || !unanswerable.isEmpty {
+            forgetTabChecks()
+            saveCache()
+        }
         if hasToken, login == "" || installations.isEmpty { Task { await refreshInstallations() } }
         Task { await refreshAll(force: false) }
         restartTimer()
@@ -345,9 +391,11 @@ public final class LiveFolders {
             + installations.map { .owner($0) }
         var status = self.status(folderID)
         status.lastAttemptAt = now
+        let lookups = tabLookups(carriedBy: folderID)
         var answer: GitHubPullRequestResults?
         do {
-            answer = try await client.pullRequests(for: filters, alsoCounting: counting, token: token.accessToken)
+            answer = try await client.pullRequests(for: filters, alsoCounting: counting, checking: lookups ?? [],
+                                                   token: token.accessToken)
         } catch let error as GitHubError {
             status.problem = LiveFolderProblem(error)
             if case .rateLimited(let resetAt) = error {
@@ -366,6 +414,7 @@ public final class LiveFolders {
             if store.state.liveFolder(folderID) != nil { await refresh(folderID, force: true) }
             return
         }
+        let rowsBefore = store.state.liveFolders.filter(isEnabled).flatMap { self.status($0.id).pullRequests }
         if let results = answer {
             if let login = results.login { self.login = login }
             status.pullRequests = results.pullRequests
@@ -373,7 +422,13 @@ public final class LiveFolders {
             status.lastSuccessAt = self.now()
             status.problem = nil
             status.incomplete = results.failed.union(results.truncated)
-            status.hidesSingleSignOnOrganizations = results.hidesSingleSignOnOrganizations
+            // GitHub says some organization's results were left out, for the whole answer: when a tab's
+            // lookup went unanswered too, it may be that one's, so the folder keeps what it said last
+            // (and the lookup isn't asked again). Either way this answer isn't complete.
+            let unanswered = Set(lookups ?? []).subtracting(results.lookedUp)
+            if !(results.hidesSingleSignOnOrganizations && !unanswered.isEmpty) {
+                status.hidesSingleSignOnOrganizations = results.hidesSingleSignOnOrganizations
+            }
             if let rateLimit = results.rateLimit, rateLimit.remaining < Self.reserve {
                 holdUntil = GitHubClient.clamped(rateLimit.resetAt, now: self.now())
             }
@@ -383,6 +438,13 @@ public final class LiveFolders {
             pruneHidden(folderID, found: results.pullRequests, complete: complete)
         }
         statuses[folderID] = status
+        if let results = answer, let lookups {
+            unanswerable.formUnion(Set(lookups).subtracting(results.lookedUp))
+            tabChecks = GitHubTabChecks.afterRefresh(
+                asked: lookups, checks: results.checks, rowsBefore: rowsBefore,
+                rowsNow: store.state.liveFolders.filter(isEnabled).flatMap { self.status($0.id).pullRequests },
+                tabs: store.state.tabs)
+        }
         saveCache()
         restartTimer()
     }
@@ -451,6 +513,7 @@ public final class LiveFolders {
         var login: String?
         var installations: [GitHubOwner]
         var statuses: [UUID: LiveFolderStatus]
+        var tabChecks: [GitHubPullRequestReference: GitHubPullRequest.Checks]?
     }
 
     private func loadCache() {
@@ -459,12 +522,14 @@ public final class LiveFolders {
         login = cache.login
         installations = cache.installations
         statuses = cache.statuses
+        tabChecks = cache.tabChecks ?? [:]
     }
 
     private func saveCache() {
         guard let cacheURL else { return }
         let liveIDs = Set(store.state.liveFolders.map(\.id))
-        let cache = Cache(login: login, installations: installations, statuses: statuses.filter { liveIDs.contains($0.key) })
+        let cache = Cache(login: login, installations: installations, statuses: statuses.filter { liveIDs.contains($0.key) },
+                          tabChecks: tabChecks)
         guard let data = try? JSONEncoder().encode(cache) else { return }
         let previous = cacheWrite
         cacheWrite = Task.detached(priority: .utility) {

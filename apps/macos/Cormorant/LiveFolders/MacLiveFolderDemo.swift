@@ -16,6 +16,8 @@ import Synchronization
 /// - `-liveFoldersDemoOld`: the last good refresh was three hours ago, and GitHub is now out of requests.
 /// - `-liveFoldersDemoShowSignIn`: puts the sign-in window up at launch (for a picture of it, where the
 ///   app can't be clicked).
+/// - `-liveFoldersDemoTabs`: opens tabs on three real pull requests the folder doesn't hold, whose
+///   favicons show the checks dot (running, failed, passed), and refreshes the folder for them.
 enum MacLiveFolderDemo {
     static var isOn: Bool { ProcessInfo.processInfo.arguments.contains("-liveFoldersDemo") }
 
@@ -48,6 +50,10 @@ enum MacLiveFolderDemo {
                                   archivePolicy: space.archivePolicy, profileID: space.profileID)
             }
             store.addGitHubLiveFolder(inSpace: store.state.activeSpaceID)
+        }
+        if has("-liveFoldersDemoTabs"), let folder = store.state.gitHubLiveFolder {
+            store.openLiveFolderDemoTabs()
+            await liveFolders.refresh(folder.id, force: true)
         }
         if has("-liveFoldersDemoShowSignIn") {
             let window = NSWindow(contentViewController: NSHostingController(

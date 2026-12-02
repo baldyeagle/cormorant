@@ -24,8 +24,17 @@ struct TabCard: View {
     /// Not observed: it changes on every frame of a scroll, and only a tap reads it.
     @State private var previewFrame = FrameBox()
 
+    @Environment(LiveFolders.self) private var liveFolders
+
     private static let closeDistance: CGFloat = 120
     private var host: String { tab.url?.displayHost ?? "" }
+
+    /// The address, then how a pull request's checks stand (its favicon's dot) when it's one.
+    private var accessibilityValue: String {
+        let address = tab.url?.displayString ?? ""
+        guard let mark = LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url)) else { return address }
+        return "\(address), \(mark.label)"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -39,7 +48,7 @@ struct TabCard: View {
         .gesture(SwipeUpGesture(onChanged: { dragOffset = min(0, $0) }, onEnded: swipeEnded))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(tab.displayTitle)
-        .accessibilityValue(tab.url?.displayString ?? "")
+        .accessibilityValue(accessibilityValue)
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .accessibilityHint("Opens this tab")
         // Explicit, or the merged Close button's action would be the default one.
@@ -52,6 +61,7 @@ struct TabCard: View {
     private var label: some View {
         HStack(spacing: 6) {
             FaviconView(favicons: favicons, url: tab.url, host: host)
+                .checksBadge(url: tab.url, side: 18)
             Text(tab.displayTitle)
                 .font(.footnote.weight(.semibold))
                 .lineLimit(1)

@@ -39,6 +39,7 @@ private struct Tile: View {
     let context: SidebarContext
     @State private var hovering = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
         let store = context.store
@@ -47,6 +48,7 @@ private struct Tile: View {
         // Only the tile on screen takes its icon's colours, as Arc's does.
         let look = isShown ? store.favicons.look(for: url) : nil
         Favicon(url: url, store: store, size: 20)
+            .checksBadge(url: tab.url, side: 20)
             .frame(maxWidth: .infinity)
             .frame(height: 40)
             .background {
@@ -74,6 +76,7 @@ private struct Tile: View {
             .help(tab.pinName)
             .accessibilityElement()
             .accessibilityLabel(tab.pinName)
+            .accessibilityValue(LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url))?.label ?? "")
             .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
             .popover(isPresented: context.editor.binding(renaming: tab.id), arrowEdge: .bottom) {
                 NameField(name: tab.pinName) { store.rename(tab.id, to: $0) } done: { context.editor.renaming = nil }

@@ -12,7 +12,9 @@ import Foundation
 //
 // Besides the folder's own searches, the same request asks which pull requests wait on the user's
 // review (to mark them, whichever filter found them) and, for Settings, how many a filter that's off
-// would add: counts only, no pull requests.
+// would add: counts only, no pull requests. And how the checks stand on a few pull requests open in
+// tabs that the folder doesn't hold (`checking`, as `c0`, `c1`, …): single lookups, which GitHub
+// charges nothing more for (`GitHubPullRequestReference.swift`).
 //
 // What comes back is read leniently: a pull request that can't be read is skipped, not the folder, and
 // a search that fails costs its own filter's pull requests, not the others'. Only an answer with none of
@@ -36,17 +38,27 @@ public struct GitHubClient: Sendable {
     }
 
     /// The open pull requests the folder's filters find, each once, and how many each filter matches,
-    /// `alsoCounting` too (filters that are off, for Settings). Throws `GitHubError`, or `CancellationError`.
+    /// `alsoCounting` too (filters that are off, for Settings); and how the checks stand on the pull
+    /// requests in `checking` (open tabs'), in the same request. Throws `GitHubError`, or `CancellationError`.
     public func pullRequests(for filters: GitHubPullRequestFilters, alsoCounting: [GitHubSearch.Filter] = [],
+                             checking: [GitHubPullRequestReference] = [],
                              token: String) async throws -> GitHubPullRequestResults {
         let planned = Self.plan(filters, alsoCounting: alsoCounting)
+        // Lookups only ride along: never a request of their own.
         if planned.isEmpty { return GitHubPullRequestResults() }
-        let request = Self.request(for: planned, token: token)
+        let lookups = Self.lookups(checking)
+        let request = Self.request(for: planned, lookups: lookups, token: token)
         let (data, response) = try await send(request, with: transport, unreachable: GitHubError.offline)
         guard let http = response as? HTTPURLResponse else { throw GitHubError.responseChanged("Not an HTTP response") }
         let now = now()
         try Self.checkStatus(http, now: now)
-        return try Self.results(from: data, planned: planned, response: http, now: now)
+        return try Self.results(from: data, planned: planned, lookups: lookups, response: http, now: now)
+    }
+
+    /// Each pull request once, at most `GitHubTabChecks.limit` of them, whoever asks.
+    static func lookups(_ references: [GitHubPullRequestReference]) -> [GitHubPullRequestReference] {
+        var seen = Set<GitHubPullRequestReference>()
+        return Array(references.filter { seen.insert($0).inserted }.prefix(GitHubTabChecks.limit))
     }
 
     /// The accounts and organizations the GitHub App is installed on that the signed-in account can
@@ -127,23 +139,30 @@ public struct GitHubClient: Sendable {
         return planned
     }
 
-    static func request(for planned: [Planned], token: String) -> URLRequest {
+    static func request(for planned: [Planned], lookups: [GitHubPullRequestReference] = [], token: String) -> URLRequest {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 30
-        var variables: [String: String] = [:]
+        var variables: [String: Any] = [:]
         for (index, item) in planned.enumerated() { variables["q\(index)"] = item.search.query }
-        let body: [String: Any] = ["query": query(for: planned.map(\.use)), "variables": variables]
+        for (index, lookup) in lookups.enumerated() {
+            variables["o\(index)"] = lookup.owner
+            variables["n\(index)"] = lookup.name
+            variables["p\(index)"] = lookup.number
+        }
+        let body: [String: Any] = ["query": query(for: planned.map(\.use), lookups: lookups.count), "variables": variables]
         request.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return request
     }
 
-    /// The GraphQL document: the queries go in as variables, so nothing in them needs escaping.
-    static func query(for uses: [Use]) -> String {
-        let parameters = uses.indices.map { "$q\($0): String!" }.joined(separator: ", ")
+    /// The GraphQL document: the queries (and the looked-up pull requests' owners, names and numbers)
+    /// go in as variables, so nothing in them needs escaping.
+    static func query(for uses: [Use], lookups: Int = 0) -> String {
+        let parameters = (uses.indices.map { "$q\($0): String!" }
+            + (0..<lookups).map { "$o\($0): String!, $n\($0): String!, $p\($0): Int!" }).joined(separator: ", ")
         let searches = uses.enumerated().map { index, use in
             let fields = switch use {
             case .shown: "first: \(pageSize)) { issueCount nodes { __typename ...PR } }"
@@ -151,6 +170,8 @@ public struct GitHubClient: Sendable {
             case .countOnly: "first: 0) { issueCount }"
             }
             return "  s\(index): search(type: ISSUE, query: $q\(index), \(fields)"
+        } + (0..<lookups).map { index in
+            "  c\(index): repository(owner: $o\(index), name: $n\(index)) { pullRequest(number: $p\(index)) { statusCheckRollup { state } } }"
         }
         return """
         query(\(parameters)) {
@@ -215,8 +236,8 @@ public struct GitHubClient: Sendable {
             .flatMap { GitHubURL.isGitHub($0) ? $0 : nil }
     }
 
-    static func results(from data: Data, planned: [Planned], response: HTTPURLResponse, now: Date) throws
-        -> GitHubPullRequestResults {
+    static func results(from data: Data, planned: [Planned], lookups: [GitHubPullRequestReference] = [],
+                        response: HTTPURLResponse, now: Date) throws -> GitHubPullRequestResults {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let envelope: Envelope
@@ -269,6 +290,11 @@ public struct GitHubClient: Sendable {
                 byID[pullRequest.id] = pullRequest
             }
         }
+        for (index, reference) in lookups.enumerated() {
+            guard let lookup = envelope.data?.lookups[index] else { continue }
+            results.lookedUp.insert(reference)
+            results.checks[reference] = lookup.checks
+        }
         results.pullRequests = order.compactMap { byID[$0] }
             .map { pullRequest in
                 var pullRequest = pullRequest
@@ -305,6 +331,8 @@ private struct ResponseData: Decodable {
     var rateLimit: RateLimit?
     /// By search index.
     var searches: [Int: Connection] = [:]
+    /// By lookup index: only those GitHub found.
+    var lookups: [Int: Lookup] = [:]
 
     private struct Key: CodingKey {
         var stringValue: String
@@ -322,6 +350,26 @@ private struct ResponseData: Decodable {
                   let connection = try? container.decodeIfPresent(Connection.self, forKey: key) else { continue }
             searches[index] = connection
         }
+        for key in container.allKeys where key.stringValue.hasPrefix("c") {
+            guard let index = Int(key.stringValue.dropFirst()),
+                  let lookup = try? container.decodeIfPresent(Lookup.self, forKey: key) else { continue }
+            lookups[index] = lookup
+        }
+    }
+}
+
+/// One looked-up pull request: found (its repository and the pull request both there, which the token
+/// can read), with its checks; nil checks when it has none, or a state this build doesn't know.
+private struct Lookup: Decodable {
+    var checks: GitHubPullRequest.Checks?
+
+    private struct Repository: Decodable { var pullRequest: PullRequest }
+    private struct PullRequest: Decodable { var statusCheckRollup: Rollup? }
+    private struct Rollup: Decodable { var state: String? }
+
+    init(from decoder: any Decoder) throws {
+        let repository = try Repository(from: decoder)
+        checks = repository.pullRequest.statusCheckRollup?.state.flatMap(GitHubPullRequest.Checks.init(rawValue:))
     }
 }
 

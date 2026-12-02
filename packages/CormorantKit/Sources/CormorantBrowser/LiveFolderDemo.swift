@@ -8,6 +8,8 @@ import Foundation
 // Answers GitHub's endpoints with the approved mockup's pull requests: one of each status (waiting on
 // my review, stacked with checks running, changes requested with checks failed, a Dependabot one
 // approved, a draft), signed in as octocat, installed on octocat and octo-org. Sign-in succeeds at once.
+// A pull request looked up for a tab (`c0`, `c1`, …) has checks running, failed or passed by its
+// number (`tabChecks`); `tabPullRequests` are real ones whose tabs show each.
 
 public final class DemoGitHubTransport: HTTPTransport {
     public init() {}
@@ -52,11 +54,27 @@ public final class DemoGitHubTransport: HTTPTransport {
     static let dependabot = pullRequest(67, "Bump astro to 7.0.3", repo: "octocat/cormorant", author: "dependabot", bot: true,
                                         review: "APPROVED", checks: "SUCCESS", minutesAgo: 25)
 
+    /// Real pull requests for tabs to open (their pages load from github.com), whose looked-up checks
+    /// are running, failed and passed, in that order (`tabChecks`).
+    public static let tabPullRequests = [
+        URL(string: "https://github.com/swiftlang/swift/pull/94879")!,
+        URL(string: "https://github.com/withastro/astro/pull/18914")!,
+        URL(string: "https://github.com/WebKit/WebKit/pull/82887")!,
+    ]
+
+    /// A looked-up pull request's checks, by its number: running, failed or passed in turn.
+    static func tabChecks(_ number: Int) -> String { ["SUCCESS", "PENDING", "FAILURE"][number % 3] }
+
     /// Each search by its query: who it's for decides what it holds.
     private static func graphQL(_ request: URLRequest) -> String {
         let body = (request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) ?? [:]
-        let variables = body["variables"] as? [String: String] ?? [:]
+        let allVariables = body["variables"] as? [String: Any] ?? [:]
+        let variables = allVariables.compactMapValues { $0 as? String }.filter { $0.key.hasPrefix("q") }
         var aliases: [String] = []
+        for (name, number) in allVariables.compactMapValues({ $0 as? Int }) where name.hasPrefix("p") {
+            let index = name.dropFirst()
+            aliases.append(#""c\#(index)":{"pullRequest":{"statusCheckRollup":{"state":"\#(tabChecks(number))"}}}"#)
+        }
         for (name, query) in variables.sorted(by: { $0.key < $1.key }) {
             let nodes: [String] =
                 if query.contains("author:@me") { mine }
@@ -69,6 +87,17 @@ public final class DemoGitHubTransport: HTTPTransport {
         }
         let reset = Date.now.addingTimeInterval(3600).formatted(.iso8601)
         return #"{"data":{"viewer":{"login":"octocat"},"rateLimit":{"remaining":4990,"resetAt":"\#(reset)"},\#(aliases.joined(separator: ","))}}"#
+    }
+}
+
+extension BrowserStore {
+    /// Opens a background tab on each of the demo's real pull requests (`tabPullRequests`) not open
+    /// yet, in the active Space: their favicons show the dot for running, failed and passed checks once
+    /// the folder refreshes (`-liveFoldersDemoTabs`).
+    public func openLiveFolderDemoTabs() {
+        for url in DemoGitHubTransport.tabPullRequests where !state.tabs.contains(where: { $0.url == url }) {
+            _ = openLink(url, inBackground: true, inSpace: state.activeSpaceID, from: nil, handoff: nil)
+        }
     }
 }
 

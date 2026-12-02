@@ -99,6 +99,11 @@ public struct GitHubPullRequestResults: Hashable, Sendable {
     public var skipped: Int
     /// Some organization asks for single sign-on before its pull requests show (GitHub left them out).
     public var hidesSingleSignOnOrganizations: Bool
+    /// The looked-up pull requests (open tabs') GitHub answered for. One missing wasn't found, or
+    /// couldn't be read: it costs only itself.
+    public var lookedUp: Set<GitHubPullRequestReference> = []
+    /// How the checks stand on each looked-up pull request that has them.
+    public var checks: [GitHubPullRequestReference: GitHubPullRequest.Checks] = [:]
 
     public init(pullRequests: [GitHubPullRequest] = [], login: String? = nil, rateLimit: GitHubRateLimit? = nil,
                 counts: [GitHubSearch.Filter: Int] = [:], truncated: Set<GitHubSearch.Filter> = [], failed: Set<GitHubSearch.Filter> = [], skipped: Int = 0,

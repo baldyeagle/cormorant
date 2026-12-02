@@ -171,6 +171,38 @@ import Testing
         #expect(results.pullRequests[1].checks == nil, "a state this build doesn't know")
     }
 
+    @Test func aPullRequestClosedSinceSearchIndexedItIsLeftOutAndAMergedOneSaysSo() async throws {
+        let state = { (pr: String, state: String) in pr.replacingOccurrences(of: #""isDraft""#, with: #""state":\#(state),"isDraft""#) }
+        let open = state(pullRequest("PR_a", number: 1, updated: "2026-12-01T10:00:00Z"), #""OPEN","mergedAt":null"#)
+        let merged = state(pullRequest("PR_m", number: 2, updated: "2026-12-01T09:00:00Z"), #""MERGED","mergedAt":"2026-12-01T09:30:00Z""#)
+        let closed = state(pullRequest("PR_c", number: 3, updated: "2026-12-01T08:00:00Z"), #""CLOSED","mergedAt":null"#)
+        let transport = FakeTransport([.ok(body([[open, merged, closed].joined(separator: ","), ""]))])
+        let results = try await GitHubClient(transport: transport).pullRequests(for: filters, token: "tok")
+        #expect(results.pullRequests.map(\.id) == ["PR_a", "PR_m"])
+        #expect(results.pullRequests[0].mergedAt == nil)
+        #expect(results.pullRequests[1].mergedAt == ISO8601DateFormatter().date(from: "2026-12-01T09:30:00Z"))
+        #expect(results.skipped == 0, "not unreadable: the answer is still complete")
+    }
+
+    @Test func pullRequestsFollowedByIDSayWhichHaveMerged() async throws {
+        let data = body([pullRequest("PR_a", number: 1, updated: "2026-12-01T10:00:00Z"), ""])
+            .replacingOccurrences(of: #"{"data":{"#, with: #"{"data":{"known":[{"id":"PR_m","state":"MERGED","mergedAt":"2026-12-01T09:30:00Z"},{"id":"PR_c","state":"CLOSED","mergedAt":null},null,{"id":"PR_o","state":"OPEN","mergedAt":null},{"id":7}],"#)
+        let transport = FakeTransport([.ok(data)])
+        let results = try await GitHubClient(transport: transport)
+            .pullRequests(for: filters, following: ["PR_m", "PR_c", "PR_gone", "PR_o", "PR_m"], token: "tok")
+        #expect(results.mergedAt == ["PR_m": ISO8601DateFormatter().date(from: "2026-12-01T09:30:00Z")!])
+        #expect(results.pullRequests.map(\.id) == ["PR_a"])
+        let sent = try #require(transport.requests.first?.httpBody.flatMap { try JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+        #expect((sent["variables"] as? [String: Any])?["ids"] as? [String] == ["PR_m", "PR_c", "PR_gone", "PR_o"], "each once")
+        #expect((sent["query"] as? String)?.contains("known: nodes(ids: $ids)") == true)
+
+        // Following nothing asks after nothing.
+        let none = FakeTransport([.ok(body([pullRequest("PR_a", number: 1, updated: "2026-12-01T10:00:00Z"), ""]))])
+        _ = try await GitHubClient(transport: none).pullRequests(for: filters, token: "tok")
+        let plain = try #require(none.requests.first?.httpBody.flatMap { String(data: $0, encoding: .utf8) })
+        #expect(!plain.contains("nodes(ids"))
+    }
+
     @Test func aPullRequestWhoseURLIsntAGitHubPageIsSkipped() async throws {
         let forged = pullRequest("PR_a", number: 1, updated: "2026-12-01T10:00:00Z")
         let transport = FakeTransport([.ok(body([
@@ -305,7 +337,7 @@ import Testing
         let request = try #require(transport.requests.first)
         let query = try #require(request.jsonBody["query"] as? String)
         #expect(query.contains("$o0: String!, $n0: String!, $p0: Int!"))
-        #expect(query.contains("c0: repository(owner: $o0, name: $n0) { pullRequest(number: $p0) { statusCheckRollup { state } } }"))
+        #expect(query.contains("c0: repository(owner: $o0, name: $n0) { pullRequest(number: $p0) { state statusCheckRollup { state } } }"))
         #expect(query.contains("c1: repository(owner: $o1, name: $n1)"))
         #expect(!query.contains("c2:"))
         let variables = request.jsonBody["variables"] as? [String: Any] ?? [:]
@@ -338,15 +370,17 @@ import Testing
             #""c3":{"pullRequest":null}"#,
             #""c4":{"pullRequest":{"statusCheckRollup":{"state":"SOMETHING_NEW"}}}"#,
             #""c5":{"pullRequest":{"statusCheckRollup":{"state":"PENDING"}}}"#,
+            #""c6":{"pullRequest":{"state":"MERGED","statusCheckRollup":{"state":"SUCCESS"}}}"#,
         ].joined(separator: ",")
         let mine = pullRequest("PR_a", number: 1, updated: "2026-12-01T10:00:00Z")
         var answer = body([mine, ""], errors: #"[{"type":"NOT_FOUND","path":["c2"],"message":"Could not resolve to a Repository"}]"#)
         answer = answer.replacingOccurrences(of: #""s0":"#, with: lookups + #","s0":"#)
-        let asked = references([11, 12, 13, 14, 15, 16])
+        let asked = references([11, 12, 13, 14, 15, 16, 17])
         let results = try await GitHubClient(transport: FakeTransport([.ok(answer)]))
             .pullRequests(for: filters, checking: asked, token: "tok")
         #expect(results.pullRequests.map(\.id) == ["PR_a"], "the folder's own list is untouched")
-        #expect(results.lookedUp == [asked[0], asked[1], asked[4], asked[5]])
-        #expect(results.checks == [asked[0]: .failure, asked[5]: .pending])
+        #expect(results.lookedUp == [asked[0], asked[1], asked[4], asked[5], asked[6]])
+        #expect(results.checks == [asked[0]: .failure, asked[5]: .pending, asked[6]: .success])
+        #expect(results.merged == [asked[6]])
     }
 }

@@ -2,9 +2,9 @@ import CormorantBrowser
 import SwiftUI
 
 /// How the checks stand on the GitHub pull request a tab is on: a dot at the bottom-right corner of the
-/// tab's favicon, in the live folder rows' colors (amber running, red failed, green passed), cut into
+/// tab's favicon, in the live folder rows' colors (amber running, red failed, green passed, purple merged), cut into
 /// the icon so it reads on any background. Nothing on any other page, or with no live folder on or no
-/// GitHub sign-in (`LiveFolders.checks(forTabAt:)`: a lookup rides along in the folder's refresh, never
+/// GitHub sign-in (`LiveFolders.tabMark(forTabAt:)`: a lookup rides along in the folder's refresh, never
 /// a request of its own).
 struct ChecksBadge: ViewModifier {
     /// The tab's page.
@@ -17,7 +17,7 @@ struct ChecksBadge: ViewModifier {
     func body(content: Content) -> some View {
         // Asked again each minute, so a dot goes once its news is over 15 minutes old.
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
-            badged(content, mark: LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: url, at: timeline.date)))
+            badged(content, mark: liveFolders?.tabMark(forTabAt: url, at: timeline.date))
         }
     }
 

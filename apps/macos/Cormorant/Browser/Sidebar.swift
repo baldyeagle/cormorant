@@ -307,7 +307,7 @@ struct TabRow: View {
             store.activate(tab.id)
         }
         .accessibilityElement(children: context.editor.renaming == tab.id ? .contain : .combine)
-        .accessibilityValue(LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url))?.label ?? "")
+        .accessibilityValue(liveFolders.tabMark(forTabAt: tab.url)?.label ?? "")
         .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
         .contextMenu { TabMenu(tab: tab, context: context) }
     }

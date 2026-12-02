@@ -26,6 +26,12 @@ private final class ScriptedGitHub: HTTPTransport {
     func answerGraphQL(_ answers: Answer...) { state.withLock { $0.graphQL += answers } }
     func whileWaiting(_ action: @escaping @Sendable () async -> Void) { meanwhile.withLock { $0 = action } }
     var graphQLRequests: Int { state.withLock { $0.requests.filter { $0.url == GitHubClient.endpoint }.count } }
+    /// The pull request IDs the last GraphQL request followed (`ids`).
+    var lastFollowed: [String] {
+        let request = state.withLock { $0.requests.last { $0.url == GitHubClient.endpoint } }
+        let body = request?.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        return (body?["variables"] as? [String: Any])?["ids"] as? [String] ?? []
+    }
     /// The pull request numbers the last GraphQL request looked up, in order.
     var lastLookups: [Int] {
         let request = state.withLock { $0.requests.last { $0.url == GitHubClient.endpoint } }
@@ -67,10 +73,12 @@ private final class ScriptedGitHub: HTTPTransport {
     }
 }
 
-private func pullRequest(_ id: String, head: String = "sha1", checks: String = "SUCCESS") -> String {
-    """
-    {"__typename":"PullRequest","id":"\(id)","number":1,"title":"Fix","url":"https://github.com/octo/app/pull/1",\
-    "isDraft":false,"updatedAt":"2026-12-01T10:00:00Z","reviewDecision":null,"headRefOid":"\(head)",\
+private func pullRequest(_ id: String, head: String = "sha1", checks: String = "SUCCESS", title: String = "Fix",
+                         number: Int = 1, updated: String = "2026-12-01T10:00:00Z", merged: String? = nil) -> String {
+    let state = merged.map { #""state":"MERGED","mergedAt":"\#($0)","# } ?? ""
+    return """
+    {"__typename":"PullRequest","id":"\(id)","number":\(number),"title":"\(title)","url":"https://github.com/octo/app/pull/\(number)",\
+    \(state)"isDraft":false,"updatedAt":"\(updated)","reviewDecision":null,"headRefOid":"\(head)",\
     "repository":{"nameWithOwner":"octo/app"},"author":{"__typename":"User","login":"octocat"},\
     "statusCheckRollup":{"state":"\(checks)"},"stack":null,"stackEntry":null,"reviews":{"nodes":[]}}
     """
@@ -78,17 +86,21 @@ private func pullRequest(_ id: String, head: String = "sha1", checks: String = "
 
 /// The default folder's answer: created by me (`mine`), then waiting on my review (`review`); and the
 /// lookups for tabs' pull requests, by alias (`c0`, …): a state, "none" for no checks, nil for not found.
-private func answer(mine: [String], review: [String] = [], remaining: Int = 4000, lookups: [String?] = []) -> ScriptedGitHub.Answer {
+/// `known`: what GitHub says of the pull requests followed by ID, as JSON (`[{"id":…,"state":…}]`).
+private func answer(mine: [String], review: [String] = [], remaining: Int = 4000, lookups: [String?] = [],
+                    known: String? = nil) -> ScriptedGitHub.Answer {
     let lookups = lookups.enumerated().map { index, state in
         let value = switch state {
         case nil: "null"
         case "none": #"{"pullRequest":{"statusCheckRollup":null}}"#
+        case "merged": #"{"pullRequest":{"state":"MERGED","statusCheckRollup":{"state":"SUCCESS"}}}"#
         case let state?: #"{"pullRequest":{"statusCheckRollup":{"state":"\#(state)"}}}"#
         }
         return #""c\#(index)":\#(value),"#
     }.joined()
     return .body("""
         {"data":{"viewer":{"login":"octocat"},"rateLimit":{"remaining":\(remaining),"resetAt":"2026-12-01T20:00:00Z"},\(lookups)\
+        \(known.map { #""known":\#($0),"# } ?? "")\
         "s0":{"issueCount":\(mine.count),"nodes":[\(mine.joined(separator: ","))]},\
         "s1":{"issueCount":\(review.count),"nodes":[\(review.joined(separator: ","))]}}}
         """)
@@ -388,6 +400,294 @@ struct LiveFolderServiceTests {
         #expect(!rig.store.listedTabs.contains { $0.id == first })
         rig.folders.signOut()
         #expect(rig.store.listedTabs.contains { $0.id == first })
+    }
+
+    @Test func aNewTabListsTheSpacesLiveFolderAndNotItsRowsTabsAgain() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        let rowTab = try #require(rig.store.openLiveFolderItem(URL(string: "https://github.com/octo/app/pull/1")!,
+                                                               item: "PR_a", inLiveFolder: folder.id))
+        let other = try #require(rig.store.openLink(URL(string: "https://example.com/")!, inBackground: false, inSpace: nil,
+                                                    from: nil, handoff: nil))
+
+        rig.store.newTab()
+        var shown = AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.liveFolders.map(\.id) == [folder.id])
+        #expect(!shown.openTabs.contains { $0.id == rowTab }, "its row is in the folder")
+        #expect(shown.openTabs.contains { $0.id == other })
+        #expect(AddressPanel.shown(for: nil, lookup: .init(), in: rig.store).liveFolders.isEmpty, "no live folders asked for")
+
+        // The GitHub switch off here: no folder, and its row's tab is an ordinary tab again.
+        rig.store.set(Settings.gitHubLiveFolders, to: false, at: .device)
+        shown = AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.liveFolders.isEmpty)
+        #expect(shown.openTabs.contains { $0.id == rowTab })
+        rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .device)
+
+        // Only a new tab's panel: not editing this tab's address.
+        rig.store.cancelComposing()
+        #expect(AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders).liveFolders.isEmpty)
+    }
+
+    @Test func aNewTabListsPinnedFoldersAndNotTheirTabsAgain() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let open = { (path: String) in
+            rig.store.openLink(URL(string: "https://example.com/\(path)")!, inBackground: false, inSpace: nil, from: nil, handoff: nil)
+        }
+        let pin = try #require(open("pin"))
+        let inFolder = try #require(open("folder"))
+        let loose = try #require(open("loose"))
+        rig.store.pin(pin)
+        rig.store.pin(inFolder, place: .list)
+        let folderID = try #require(rig.store.newFolder(with: inFolder, name: "Research"))
+
+        rig.store.newTab()
+        let shown = AddressPanel.shown(for: nil, lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.pinItems.map(\.id) == [pin, folderID])
+        #expect(shown.pins.map(\.id) == [pin])
+        #expect(!shown.openTabs.contains { $0.id == inFolder }, "its folder's tile has it")
+        #expect(shown.openTabs.contains { $0.id == loose })
+    }
+
+    @Test func typingFindsALiveFoldersPullRequestsByTitleRepositoryAuthorOrNumber() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a"), pullRequest("PR_b", title: "Shall: fee tiers", number: 645)]))
+        await rig.folders.refresh(folder.id, force: true)
+        rig.store.newTab()
+        func found(_ query: String) -> [String] {
+            AddressPanel.shown(for: query, lookup: .init(), in: rig.store, liveFolders: rig.folders).pullRequests.map(\.pullRequest.id)
+        }
+        #expect(found("fee") == ["PR_b"])
+        #expect(found("#645") == ["PR_b"])
+        #expect(found("octo/app fix") == ["PR_a"])
+        #expect(Set(found("octocat")) == ["PR_a", "PR_b"], "the author")
+        #expect(found("nothing like it").isEmpty)
+        #expect(found("#64").isEmpty, "a number is matched whole")
+        #expect(AddressPanel.matches("#1", try #require(rig.folders.rows(folder).first { $0.id == "PR_a" })))
+        #expect(AddressPanel.shown(for: "fee", lookup: .init(), in: rig.store).pullRequests.isEmpty, "no live folders asked for")
+
+        // Hidden, switched off or signed out: not found.
+        let hidden = try #require(rig.folders.rows(folder).first { $0.id == "PR_b" })
+        rig.folders.hide(hidden, in: folder.id, for: .oneHour)
+        #expect(found("fee").isEmpty)
+        rig.folders.unhide(hidden.id, in: folder.id)
+        rig.store.set(Settings.gitHubLiveFolders, to: false, at: .device)
+        #expect(found("fee").isEmpty)
+        rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .device)
+        rig.folders.signOut()
+        #expect(found("fee").isEmpty)
+    }
+
+    @Test func typingFindsTheSpacesFoldersByName() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let live = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let pin = try #require(rig.store.openLink(URL(string: "https://example.com/pin")!, inBackground: false, inSpace: nil,
+                                                  from: nil, handoff: nil))
+        let inFolder = try #require(rig.store.openLink(URL(string: "https://example.com/paper")!, inBackground: false,
+                                                       inSpace: nil, from: nil, handoff: nil))
+        rig.store.pin(pin)
+        rig.store.pin(inFolder, place: .list)
+        let research = try #require(rig.store.newFolder(with: inFolder, name: "Research"))
+        rig.store.newTab()
+        func found(_ query: String, liveFolders: Bool = true) -> [UUID] {
+            let shown = AddressPanel.shown(for: query, lookup: .init(), in: rig.store, liveFolders: liveFolders ? rig.folders : nil)
+            return shown.pinItems.map(\.id) + shown.liveFolders.map(\.id)
+        }
+        #expect(found("pull requests") == [live.id])
+        #expect(found("PULL") == [live.id], "ignoring case")
+        #expect(found("github") == [live.id], "its source")
+        #expect(found("req") == [live.id])
+        #expect(found("res") == [research])
+        #expect(found("e").isEmpty, "from the start of a word")
+        #expect(found("example").isEmpty, "a pin is found as an open tab, not here")
+        #expect(found("pull folders").isEmpty, "every word")
+        #expect(found("pull", liveFolders: false).isEmpty, "no live folders asked for")
+
+        // An open folder's tabs aren't listed again as open tabs.
+        let shown = AddressPanel.shown(for: "res", lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(AddressPanel.tabsInOpenFolder(research, shown: shown, in: rig.store, liveFolders: rig.folders) == [inFolder])
+        #expect(AddressPanel.tabsInOpenFolder(nil, shown: shown, in: rig.store, liveFolders: rig.folders).isEmpty)
+
+        rig.store.set(Settings.gitHubLiveFolders, to: false, at: .device)
+        #expect(found("pull").isEmpty, "switched off")
+        rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .device)
+
+        // Editing a tab's address finds no folders.
+        rig.store.cancelComposing()
+        #expect(found("pull").isEmpty)
+    }
+
+    @Test func aPullRequestWhoseTabIsListedIsFoundAsThatTab() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        rig.store.newTab()
+        var shown = AddressPanel.shown(for: "octo/app", lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.pullRequests.map(\.pullRequest.id) == ["PR_a"], "no tab on it yet")
+
+        let rowTab = try #require(rig.store.openLiveFolderItem(URL(string: "https://github.com/octo/app/pull/1")!,
+                                                               item: "PR_a", inLiveFolder: folder.id))
+        _ = rig.store.openLink(URL(string: "https://example.com/")!, inBackground: false, inSpace: nil, from: nil, handoff: nil)
+        rig.store.newTab()
+        shown = AddressPanel.shown(for: "octo/app", lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(shown.openTabs.map(\.id) == [rowTab])
+        #expect(shown.pullRequests.isEmpty, "listed once, as its tab")
+    }
+
+    @Test func aMergedPullRequestStaysInItsPlaceMarkedMergedForAnHour() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let iso = { (date: Date) in ISO8601DateFormatter().string(from: date) }
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a", updated: "2026-12-01T10:00:00Z", merged: nil),
+                                               pullRequest("PR_b", number: 2, updated: "2026-12-01T09:00:00Z"),
+                                               pullRequest("PR_c", number: 3, updated: "2026-12-01T08:00:00Z")]))
+        await rig.folders.refresh(folder.id, force: true)
+
+        // PR_b merged and left the search; PR_c was closed. Both are asked after by ID.
+        let mergedAt = rig.clock.now
+        rig.advance(120)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")],
+                                        known: #"[{"id":"PR_a","state":"OPEN","mergedAt":null},{"id":"PR_b","state":"MERGED","mergedAt":"\#(iso(mergedAt))"},{"id":"PR_c","state":"CLOSED","mergedAt":null}]"#))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(Set(rig.github.lastFollowed) == ["PR_a", "PR_b", "PR_c"])
+        #expect(rig.folders.rows(folder).map(\.id) == ["PR_a", "PR_b"], "where it was")
+        #expect(rig.folders.rows(folder).map(\.isMerged) == [false, true])
+
+        // Asked after again; an answer that doesn't say (unread) leaves it merged.
+        rig.advance(120)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")], known: "[null,null]"))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastFollowed.contains("PR_b"))
+        #expect(rig.folders.rows(folder).map(\.id) == ["PR_a", "PR_b"])
+
+        // An hour after it merged it's gone, refreshed or not.
+        rig.advance(LiveFolders.mergedRowLifetime)
+        #expect(rig.folders.rows(folder).map(\.id) == ["PR_a"])
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.status(folder.id).pullRequests.map(\.id) == ["PR_a"])
+        #expect(!rig.github.lastFollowed.contains("PR_c"), "a closed one is forgotten")
+    }
+
+    @Test func aTabOnAPullRequestMergedWhileItsChecksRanIsLookedUpNotLeftRunning() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a"), pullRequest("PR_b", checks: "PENDING", number: 2)]))
+        await rig.folders.refresh(folder.id, force: true)
+        let url = URL(string: "https://github.com/octo/app/pull/2")!
+        _ = try #require(rig.store.openLiveFolderItem(url, item: "PR_b", inLiveFolder: folder.id))
+        #expect(rig.folders.checks(forTabAt: url) == .pending)
+
+        let mergedAt = ISO8601DateFormatter().string(from: rig.clock.now)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")],
+                                        known: #"[{"id":"PR_b","state":"MERGED","mergedAt":"\#(mergedAt)"}]"#))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.rows(folder).first { $0.id == "PR_b" }?.isMerged == true)
+        #expect(rig.folders.checks(forTabAt: url) == nil, "not its checks from before it merged")
+        #expect(rig.folders.tabMark(forTabAt: url) == .merged)
+
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")], lookups: ["SUCCESS"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups == [2])
+        #expect(rig.folders.checks(forTabAt: url) == .success)
+        #expect(rig.folders.tabMark(forTabAt: url) == .merged, "merged, whatever its checks did")
+
+        // Past its hour, before the refresh that drops the row, it still says merged.
+        rig.advance(LiveFolders.mergedRowLifetime - 5 * 60)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")], lookups: ["SUCCESS"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.rows(folder).contains { $0.id == "PR_b" }, "just inside its hour")
+        rig.advance(10 * 60)
+        #expect(rig.folders.tabMark(forTabAt: url) == .merged, "the row's hour is up, not refreshed away yet")
+
+        // Its row gone after the hour, a lookup says it merged.
+        rig.advance(LiveFolders.mergedRowLifetime)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")], lookups: ["merged"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups == [2])
+        #expect(rig.folders.tabMark(forTabAt: url) == .merged)
+        #expect(LiveFolderWording.ChecksMark.merged.label == "Merged")
+        // Known merged, it isn't asked about again.
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups.isEmpty)
+        #expect(rig.folders.tabMark(forTabAt: url) == .merged)
+    }
+
+    @Test func aTabOnAMergedPullRequestNoFolderHoldsIsMarkedMerged() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let url = URL(string: "https://github.com/octo/app/pull/9")!
+        _ = openTab(url.absoluteString, in: rig, viewed: 0)
+        rig.github.answerGraphQL(answer(mine: [], lookups: ["merged"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.checks(forTabAt: url) == .success)
+        #expect(rig.folders.tabMark(forTabAt: url) == .merged)
+        // A merge is for good: not asked about again, still merged.
+        rig.github.answerGraphQL(answer(mine: []))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.lastLookups.isEmpty)
+        #expect(rig.folders.tabMark(forTabAt: url) == .merged)
+        // A relaunch shows it at once.
+        await rig.folders.cacheWritten()
+        let relaunched = rig.make()
+        #expect(relaunched.tabMark(forTabAt: url) == .merged)
+    }
+
+    @Test func anAnswerLostToTheFollowedIDsIsAskedAgainWithoutThem() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        await rig.folders.refresh(folder.id, force: true)
+        rig.github.answerGraphQL(.body(#"{"data":null,"errors":[{"message":"Too many IDs"}]}"#),
+                                 answer(mine: [pullRequest("PR_a"), pullRequest("PR_b", number: 2)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.status(folder.id).problem == nil)
+        #expect(rig.folders.rows(folder).map(\.id).sorted() == ["PR_a", "PR_b"])
+        #expect(rig.github.lastFollowed.isEmpty, "asked again without them")
+    }
+
+    @Test func aMergedRowLeavesWithTheFilterThatFoundIt() {
+        var held = GitHubPullRequest(id: "PR_b", number: 2, title: "Fix", url: URL(string: "https://github.com/octo/app/pull/2")!,
+                                     repository: "octo/app", author: "octocat", updatedAt: .now, matched: [.createdByMe])
+        let now = Date.now
+        var results = GitHubPullRequestResults()
+        results.mergedAt = ["PR_b": now]
+        #expect(LiveFolders.rows(after: results, before: [held], filters: [.createdByMe], now: now).map(\.id) == ["PR_b"])
+        #expect(LiveFolders.rows(after: results, before: [held], filters: [.reviewRequestedOfMe], now: now).isEmpty,
+                "the filters changed: it isn't this folder's any more")
+        held.mergedAt = now.addingTimeInterval(-LiveFolders.mergedRowLifetime)
+        #expect(LiveFolders.rows(after: GitHubPullRequestResults(), before: [held], filters: [.createdByMe], now: now).isEmpty)
+    }
+
+    @Test func oneSearchStillFindsAfterItMergedShowsMergedInItsPlace() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a", updated: "2026-12-01T10:00:00Z"),
+                                               pullRequest("PR_b", number: 2, updated: "2026-12-01T09:00:00Z")]))
+        await rig.folders.refresh(folder.id, force: true)
+        // Merging moved its updatedAt; search's index hasn't caught up with its state.
+        let mergedAt = ISO8601DateFormatter().string(from: rig.clock.now)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a", updated: "2026-12-01T10:00:00Z"),
+                                               pullRequest("PR_b", number: 2, updated: "2026-12-01T11:00:00Z", merged: mergedAt)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.rows(folder).map(\.id) == ["PR_a", "PR_b"], "where it was, not moved up")
+        #expect(rig.folders.rows(folder).last?.isMerged == true)
+        #expect(LiveFolderWording.checksMark(try #require(rig.folders.rows(folder).last)) == nil, "no checks once merged")
     }
 
     @Test func aRelaunchShowsTheLastListAtOnce() async throws {

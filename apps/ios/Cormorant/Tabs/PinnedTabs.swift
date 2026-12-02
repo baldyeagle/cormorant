@@ -224,7 +224,7 @@ struct PinnedRow: View {
         }
         .accessibilityLabel(tab.pinName)
         .accessibilityValue(tab.pinAccessibilityValue(
-            isActive: isActive, checks: LiveFolderWording.checksMark(liveFolderService.checks(forTabAt: tab.url))))
+            isActive: isActive, checks: liveFolderService.tabMark(forTabAt: tab.url)))
         .accessibilityHint("Opens this pinned tab")
         .accessibilityIdentifier("PinnedTab")
         .accessibilityActions {
@@ -303,35 +303,85 @@ struct PinnedRow: View {
     private static let dragPrefix = "cormorant-pin:"
 }
 
-/// The Space's pinned tabs under the search field while composing a new tab, four to a row: tap one
-/// to go to it.
+/// The Space's pins under the search field while composing a new tab, four to a row, in the switcher
+/// row's order: its pins and pinned folders, then its live folders. Tap a pin to go to it, a folder to
+/// show its contents under the grid (`openFolderID`, ringed) or hide them again.
 struct PinGrid: View {
     @Environment(BrowserStore.self) private var store
     @Environment(LiveFolders.self) private var liveFolders: LiveFolders?
-    let pins: [CormorantCore.Tab]
+    let items: [SidebarItem]
+    var liveFolderItems: [LiveFolder] = []
+    var openFolderID: UUID?
     let onOpen: (CormorantCore.Tab) -> Void
+    var onToggleFolder: (UUID) -> Void = { _ in }
+
+    init(items: [SidebarItem], liveFolders: [LiveFolder] = [], openFolderID: UUID? = nil,
+         onOpen: @escaping (CormorantCore.Tab) -> Void, onToggleFolder: @escaping (UUID) -> Void = { _ in }) {
+        self.items = items
+        self.liveFolderItems = liveFolders
+        self.openFolderID = openFolderID
+        self.onOpen = onOpen
+        self.onToggleFolder = onToggleFolder
+    }
+
+    private var accent: Color { store.shownSpace?.color.color ?? .accentColor }
 
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .top), count: 4), spacing: 14) {
-            ForEach(pins) { tab in
-                let isActive = tab.id == store.state.activeTabID
-                Button {
-                    onOpen(tab)
-                } label: {
-                    PinTile(tab: tab, favicons: store.favicons, isActive: isActive,
-                            accent: store.shownSpace?.color.color ?? .accentColor)
+            ForEach(items) { item in
+                switch item {
+                case .tab(let tab): pin(tab)
+                case .folder(let folder, let tabs): folderTile(folder, tabs: tabs)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tab.pinName)
-                .accessibilityValue(tab.pinAccessibilityValue(
-                    isActive: isActive, checks: LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: tab.url))))
-                .accessibilityHint("Goes to this pinned tab")
-                .accessibilityIdentifier("PinGridTab")
             }
+            ForEach(liveFolderItems) { liveFolderTile($0) }
         }
         .padding(.top, 10)
         .padding(.bottom, 6)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Pinned tabs")
+        .accessibilityLabel("Pinned")
+    }
+
+    private func pin(_ tab: CormorantCore.Tab) -> some View {
+        let isActive = tab.id == store.state.activeTabID
+        return Button {
+            onOpen(tab)
+        } label: {
+            PinTile(tab: tab, favicons: store.favicons, isActive: isActive, accent: accent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(tab.pinName)
+        .accessibilityValue(tab.pinAccessibilityValue(
+            isActive: isActive, checks: liveFolders?.tabMark(forTabAt: tab.url)))
+        .accessibilityHint("Goes to this pinned tab")
+        .accessibilityIdentifier("PinGridTab")
+    }
+
+    private func folderTile(_ folder: Folder, tabs: [CormorantCore.Tab]) -> some View {
+        let isOpen = openFolderID == folder.id
+        return Button {
+            onToggleFolder(folder.id)
+        } label: {
+            FolderTile(folder: folder, isActive: isOpen, accent: accent)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(folder.name)
+        .accessibilityValue("Pinned folder, \(FolderCard.count(tabs.count)), \(isOpen ? "open" : "closed")")
+        .accessibilityHint(isOpen ? "Hides its tabs" : "Shows its tabs")
+        .accessibilityIdentifier("PinGridFolder")
+    }
+
+    private func liveFolderTile(_ folder: LiveFolder) -> some View {
+        let isOpen = openFolderID == folder.id
+        return Button {
+            onToggleFolder(folder.id)
+        } label: {
+            LiveFolderTile(folder: folder, accent: accent, isOpen: isOpen)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(folder.name)
+        .accessibilityValue("Live folder, \(isOpen ? "open" : "closed")")
+        .accessibilityHint(isOpen ? "Hides its pull requests" : "Shows its pull requests")
+        .accessibilityIdentifier("PinGridLiveFolder")
     }
 }

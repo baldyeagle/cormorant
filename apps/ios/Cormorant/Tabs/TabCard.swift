@@ -32,7 +32,7 @@ struct TabCard: View {
     /// The address, then how a pull request's checks stand (its favicon's dot) when it's one.
     private var accessibilityValue: String {
         let address = tab.url?.displayString ?? ""
-        guard let mark = LiveFolderWording.checksMark(liveFolders.checks(forTabAt: tab.url)) else { return address }
+        guard let mark = liveFolders.tabMark(forTabAt: tab.url) else { return address }
         return "\(address), \(mark.label)"
     }
 

@@ -1,5 +1,6 @@
 import CormorantBrowser
 import CormorantCore
+import CormorantLiveFolders
 import SwiftUI
 
 /// The search panel: an in-place overlay (not a `.sheet`) that rides on the keyboard, with the
@@ -57,6 +58,10 @@ struct SearchSheet: View {
     @State private var lookup = Lookup()
     /// This panel, to `PasteAndGo`.
     @State private var pasteOwner = UUID()
+    /// The pinned folder or live folder whose contents show under the grid, from its tile.
+    @State private var openFolderID: UUID?
+    @State private var showsLiveFolderSettings = false
+    @State private var showsGitHubSignIn = false
     @ScaledMetric(relativeTo: .body) private var fieldHeight: CGFloat = 48
     @ScaledMetric(relativeTo: .body) private var iconSide: CGFloat = 18
 
@@ -97,10 +102,19 @@ struct SearchSheet: View {
             Task { selectAll() }
         }
         .onChange(of: text) { old, new in textDidChange(from: old, to: new) }
+        .onChange(of: query) {
+            // An open folder the text no longer finds closes, so it isn't left open unseen (as on the Mac).
+            if let openFolderID, !shown.pinItems.contains(where: { $0.id == openFolderID }),
+               !shown.liveFolders.contains(where: { $0.id == openFolderID }) {
+                self.openFolderID = nil
+            }
+        }
         .onChange(of: isTabSearch, initial: true) {
             Self.offerPaste(owner: pasteOwner, store: store, onDismiss: onDismiss)
         }
         .onDisappear { PasteAndGo.release(pasteOwner) }
+        .sheet(isPresented: $showsLiveFolderSettings) { SettingsView(opensLiveFolders: true) }
+        .sheet(isPresented: $showsGitHubSignIn) { GitHubSignInSheet() }
         .task(id: store.activeProfileID) {
             completionHosts = await store.browsingHistory?.completionHosts(profile: store.activeProfileID) ?? []
         }
@@ -326,17 +340,30 @@ struct SearchSheet: View {
     private func rows(_ shown: Shown) -> some View {
         VStack(spacing: 8) {
             if shown.incognitoNote { incognitoNote }
-            if !shown.pins.isEmpty {
-                PinGrid(pins: shown.pins) { tab in
-                    if tab.id == store.state.activeTabID { store.cancelComposing() } else { store.activate(tab.id) }
-                    onDismiss()
-                }
+            if !shown.pinItems.isEmpty || !shown.liveFolders.isEmpty {
+                PinGrid(items: shown.pinItems, liveFolders: shown.liveFolders, openFolderID: openFolderID,
+                        onOpen: { tab in
+                            if tab.id == store.state.activeTabID { store.cancelComposing() } else { store.activate(tab.id) }
+                            onDismiss()
+                        },
+                        onToggleFolder: toggleFolder)
+                openFolder(shown)
             }
             if isTabSearch {
                 SectionHeader(title: shown.tabsHeader)
             }
-            if !shown.openTabs.isEmpty {
-                VStack(spacing: 0) { ForEach(shown.openTabs) { tabRow($0) } }
+            // What the open folder lists isn't listed again.
+            let inOpenFolder = AddressPanel.tabsInOpenFolder(openFolderID, shown: shown, in: store, liveFolders: liveFolders)
+            let openTabs = shown.openTabs.filter { !inOpenFolder.contains($0.id) }
+            let pullRequests = shown.pullRequests.filter { !isOpenLiveFolder($0.folder.id, in: shown) }
+            if !openTabs.isEmpty {
+                VStack(spacing: 0) { ForEach(openTabs) { tabRow($0) } }
+            }
+            if !pullRequests.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(pullRequests) { match in pullRequestRow(match.pullRequest, folder: match.folder) }
+                }
+                .padding(.horizontal, -6)
             }
             if !shown.pages.isEmpty {
                 VStack(spacing: 0) { ForEach(shown.pages, id: \.key) { pageRow($0) } }
@@ -351,7 +378,7 @@ struct SearchSheet: View {
         .padding(.horizontal, 12)
     }
 
-    private var shown: Shown { Self.shown(for: query, lookup: lookup, in: store) }
+    private var shown: Shown { Self.shown(for: query, lookup: lookup, in: store, liveFolders: liveFolders) }
 
     private var incognitoNote: some View {
         VStack(spacing: 6) {
@@ -369,8 +396,67 @@ struct SearchSheet: View {
         .accessibilityIdentifier("IncognitoNote")
     }
 
-    static func shown(for query: String?, lookup: Lookup, in store: BrowserStore) -> Shown {
-        AddressPanel.shown(for: query, lookup: lookup, in: store)
+    static func shown(for query: String?, lookup: Lookup, in store: BrowserStore, liveFolders: LiveFolders? = nil) -> Shown {
+        AddressPanel.shown(for: query, lookup: lookup, in: store, liveFolders: liveFolders)
+    }
+
+    // MARK: Folders
+
+    /// A folder tile opens its contents under the grid, or closes them; one folder at a time. The
+    /// panel grows to its full height to make room.
+    private func toggleFolder(_ folderID: UUID) {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.28)) {
+            if openFolderID == folderID {
+                openFolderID = nil
+            } else {
+                openFolderID = folderID
+                isExpanded = true
+            }
+        }
+    }
+
+    /// The open folder's contents, when its tile is in the grid: a pinned folder's tabs, or a live
+    /// folder's pull requests under when it last updated and its ⋯ menu.
+    @ViewBuilder
+    private func openFolder(_ shown: Shown) -> some View {
+        if let openFolderID {
+            if let item = shown.pinItems.first(where: { $0.id == openFolderID }), case .folder(let folder, let tabs) = item {
+                VStack(alignment: .leading, spacing: 0) {
+                    OpenFolderHeader(title: folder.name, count: FolderCard.count(tabs.count))
+                    ForEach(tabs) { tabRow($0, inFolder: true) }
+                }
+                .transition(.opacity)
+            } else if let folder = shown.liveFolders.first(where: { $0.id == openFolderID }) {
+                OpenLiveFolder(folder: folder,
+                               onOpen: { openPullRequest($0, folder: folder) },
+                               onOpenInTab: { openPullRequestInTab($0, folder: folder) },
+                               onSettings: { showsLiveFolderSettings = true },
+                               onSignIn: { showsGitHubSignIn = true })
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private func isOpenLiveFolder(_ folderID: UUID, in shown: Shown) -> Bool {
+        folderID == openFolderID && shown.liveFolders.contains { $0.id == folderID }
+    }
+
+    private func pullRequestRow(_ pullRequest: GitHubPullRequest, folder: LiveFolder) -> some View {
+        PullRequestRow(pullRequest: pullRequest, folder: folder,
+                       onOpen: { openPullRequest(pullRequest, folder: folder) },
+                       onOpenInTab: { openPullRequestInTab(pullRequest, folder: folder) })
+    }
+
+    /// As "Open in the GitHub app" says: the app, or the pull request's own tab.
+    private func openPullRequest(_ pullRequest: GitHubPullRequest, folder: LiveFolder) {
+        LiveFolderOpening.open(pullRequest, folder: folder, store: store) {
+            openPullRequestInTab(pullRequest, folder: folder)
+        }
+    }
+
+    private func openPullRequestInTab(_ pullRequest: GitHubPullRequest, folder: LiveFolder) {
+        guard LiveFolderOpening.openInTab(pullRequest, folder: folder, store: store) else { return }
+        onDismiss()
     }
 
     /// The typed text, without any completion, once the user has typed; nil for the untouched URL.
@@ -382,18 +468,23 @@ struct SearchSheet: View {
 
     // MARK: Rows
 
-    private func tabRow(_ tab: CormorantCore.Tab) -> some View {
-        let host = tab.url?.displayHost ?? ""
+    /// `inFolder`: listed in an open folder's contents, where the tab it was opened from is gone to,
+    /// as its pin tile would, not edited.
+    private func tabRow(_ tab: CormorantCore.Tab, inFolder: Bool = false) -> some View {
+        // In a folder, as its pin tile and the switcher's folder panel show it: the pinned page's.
+        let url = inFolder ? tab.pinnedURL ?? tab.url : tab.url
+        let title = inFolder ? tab.pinName : tab.displayTitle
+        let host = url?.displayHost ?? ""
         let isActive = tab.id == store.state.activeTabID
         // Composing a new tab, the tab it was opened from offers its address for editing.
-        let editsTab = isActive && store.isComposingNewTab
-        let checks = LiveFolderWording.checksMark(liveFolders?.checks(forTabAt: tab.url)).map { ", \($0.label)" } ?? ""
+        let editsTab = isActive && store.isComposingNewTab && !inFolder
+        let checks = liveFolders?.tabMark(forTabAt: tab.url).map { ", \($0.label)" } ?? ""
         return SuggestionRow(
-            title: Text(tab.displayTitle), subtitle: host,
-            accessibilityLabel: editsTab ? "Edit address: \(tab.displayTitle)" : tab.displayTitle,
+            title: Text(title), subtitle: host,
+            accessibilityLabel: editsTab ? "Edit address: \(title)" : title,
             accessibilityValue: editsTab ? "\(host)\(checks)" : "\(host), open tab\(checks)"
         ) {
-            FaviconView(favicons: store.favicons, url: tab.url, host: host, side: iconSide, whitensDarkGlyphs: true)
+            FaviconView(favicons: store.favicons, url: url, host: host, side: iconSide, whitensDarkGlyphs: true)
                 .checksBadge(url: tab.url, side: iconSide)
         } trailing: {
             if editsTab {
@@ -411,7 +502,7 @@ struct SearchSheet: View {
             if editsTab {
                 editActiveTab()
             } else {
-                if !isActive { store.activate(tab.id) }
+                if !isActive { store.activate(tab.id) } else if store.isComposingNewTab { store.cancelComposing() }
                 onDismiss()
             }
         }
@@ -704,3 +795,104 @@ private struct SuggestionRow<Leading: View, Trailing: View>: View {
     }
 }
 
+
+/// The name over an open folder's contents in the new tab panel, with how many it holds.
+private struct OpenFolderHeader: View {
+    let title: String
+    let count: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .lineLimit(1)
+                .accessibilityAddTraits(.isHeader)
+            Text(count)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 10)
+        .padding(.bottom, 2)
+    }
+}
+
+/// A live folder opened in the new tab panel: its name, when it last updated (or why it couldn't)
+/// and its ⋯ menu, over its pull requests. Signed out, a button to sign in. It counts as on screen,
+/// so an old list refreshes (`LiveFolders`).
+private struct OpenLiveFolder: View {
+    @Environment(LiveFolders.self) private var liveFolders
+    let folder: LiveFolder
+    let onOpen: (GitHubPullRequest) -> Void
+    let onOpenInTab: (GitHubPullRequest) -> Void
+    let onSettings: () -> Void
+    let onSignIn: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            if !liveFolders.isSignedIn {
+                Button("Sign In to GitHub", action: onSignIn)
+                    .buttonStyle(.bordered)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 8)
+                    .accessibilityIdentifier("LiveFolderSignIn")
+            } else {
+                let rows = liveFolders.rows(folder)
+                ForEach(rows) { pullRequest in
+                    PullRequestRow(pullRequest: pullRequest, folder: folder, onOpen: { onOpen(pullRequest) },
+                                   onOpenInTab: { onOpenInTab(pullRequest) })
+                        .padding(.horizontal, -6)
+                }
+                if rows.isEmpty {
+                    Text(LiveFolderWording.emptyNote(liveFolders.status(folder.id),
+                                                     isRefreshing: liveFolders.refreshing.contains(folder.id)))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 10)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("OpenLiveFolder")
+        .onAppear { liveFolders.setOnScreen(folder.id, true) }
+        .onDisappear { liveFolders.setOnScreen(folder.id, false) }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(folder.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                    .accessibilityAddTraits(.isHeader)
+                if liveFolders.isSignedIn {
+                    TimelineView(.periodic(from: .now, by: 30)) { context in
+                        Text(LiveFolderWording.status(liveFolders.status(folder.id),
+                                                      isRefreshing: liveFolders.refreshing.contains(folder.id), now: context.date))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            Menu {
+                LiveFolderMenu(folder: folder, showsStatus: false, onSettings: onSettings)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 30, height: 30)
+                    .background(Color(.tertiarySystemFill), in: .circle)
+            }
+            .tint(.primary)
+            .accessibilityLabel("Live Folder Actions")
+        }
+        .padding(.horizontal, 4)
+        .padding(.top, 10)
+        .padding(.bottom, 2)
+    }
+}

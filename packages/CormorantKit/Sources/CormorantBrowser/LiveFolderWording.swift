@@ -51,6 +51,8 @@ public nonisolated enum LiveFolderWording {
 
     /// Waiting on the user's review comes first: it's the one asking for something.
     public static func reviewMark(_ pullRequest: GitHubPullRequest) -> ReviewMark? {
+        // Merged: reviewing's over.
+        if pullRequest.isMerged { return nil }
         if pullRequest.isWaitingOnMyReview { return .waitingOnMe }
         return switch pullRequest.reviewDecision {
         case .changesRequested: .changesRequested
@@ -67,17 +69,23 @@ public nonisolated enum LiveFolderWording {
         case running
         /// X.
         case failed
+        /// Only on a tab's favicon (`LiveFolders.tabMark(forTabAt:)`): the pull request it's on merged,
+        /// whatever its checks did. A merged row says "Merged" instead.
+        case merged
 
         public var label: String {
             switch self {
             case .passed: "Checks passed"
             case .running: "Checks running"
             case .failed: "Checks failed"
+            case .merged: "Merged"
             }
         }
     }
 
-    public static func checksMark(_ pullRequest: GitHubPullRequest) -> ChecksMark? { checksMark(pullRequest.checks) }
+    public static func checksMark(_ pullRequest: GitHubPullRequest) -> ChecksMark? {
+        pullRequest.isMerged ? nil : checksMark(pullRequest.checks)
+    }
 
     /// The mark for checks standing so: also the dot on a pull request tab's favicon
     /// (`LiveFolders.checks(forTabAt:)`).
@@ -100,12 +108,17 @@ public nonisolated enum LiveFolderWording {
 
     /// What VoiceOver says of the leading mark.
     public static func kindLabel(_ pullRequest: GitHubPullRequest) -> String {
-        pullRequest.isDraft ? "Draft pull request" : "Open pull request"
+        pullRequest.isMerged ? "Merged pull request" : pullRequest.isDraft ? "Draft pull request" : "Open pull request"
     }
+
+    /// A merged row's one mark, where an open one's checks and review go.
+    public static let merged = "Merged"
 
     /// The whole row for VoiceOver, after its title: kind, place, then each mark in the order shown.
     public static func accessibilityValue(_ pullRequest: GitHubPullRequest) -> String {
         var parts = [kindLabel(pullRequest), subtitle(pullRequest)]
+        // Merged, its stack, review and checks are over.
+        guard !pullRequest.isMerged else { return parts.joined(separator: ", ") }
         if let stack = pullRequest.stack { parts.append(stackLabel(stack)) }
         if let review = reviewMark(pullRequest) { parts.append(review.label) }
         if let checks = checksMark(pullRequest) { parts.append(checks.label) }
@@ -150,6 +163,14 @@ public nonisolated enum LiveFolderWording {
         let why = problem.explanation(timeStyle: timeStyle)
         guard status.lastSuccessAt != nil else { return why }
         return "\(updated(status.lastSuccessAt, now: now)). \(why)"
+    }
+
+    /// What an open folder with no rows says: still asking, none open, or why it couldn't ask.
+    @MainActor
+    public static func emptyNote(_ status: LiveFolderStatus, isRefreshing: Bool) -> String {
+        if status.lastSuccessAt != nil { return "No open pull requests." }
+        guard !isRefreshing, let problem = status.problem else { return "Asking GitHub" }
+        return problem.explanation()
     }
 
     // MARK: What a folder shows

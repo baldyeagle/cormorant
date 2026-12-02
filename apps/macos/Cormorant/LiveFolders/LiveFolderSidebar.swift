@@ -205,10 +205,10 @@ private struct PullRequestRow: View {
         // The row's own tab is on screen, whatever page of the pull request it's on.
         let shownTab = context.shownTabID.flatMap { context.store.state.tab($0) }
         let isShown = shownTab?.liveFolderID == folder.id && shownTab?.liveFolderItemID == pullRequest.id
-        let draft = pullRequest.isDraft
+        let kind = GitHubColor.kind(pullRequest)
         HStack(alignment: .firstTextBaseline, spacing: 9) {
-            (draft ? Octicon.draft : Octicon.pullRequest).image(size: 14)
-                .foregroundStyle(draft ? GitHubColor.draft : GitHubColor.open)
+            kind.octicon.image(size: 14)
+                .foregroundStyle(kind.color)
                 .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2.5 }
                 .frame(width: 18)
                 .help(LiveFolderWording.kindLabel(pullRequest))
@@ -216,7 +216,7 @@ private struct PullRequestRow: View {
                 // Written by whoever opened the pull request: never read as Markdown.
                 Text(verbatim: pullRequest.title)
                     .lineLimit(1)
-                    .foregroundStyle(draft ? .secondary : .primary)
+                    .foregroundStyle(pullRequest.isDraft || pullRequest.isMerged ? .secondary : .primary)
                     .fontWeight(isShown ? .medium : .regular)
                 HStack(spacing: 6) {
                     Text(verbatim: LiveFolderWording.subtitle(pullRequest))
@@ -261,12 +261,17 @@ private struct PullRequestRow: View {
 }
 
 /// The marks at the end of a row's second line, in GitHub's order: stack, review, checks.
-private struct PullRequestMarks: View {
+struct PullRequestMarks: View {
     let pullRequest: GitHubPullRequest
 
     var body: some View {
         HStack(spacing: 6) {
-            if let stack = pullRequest.stack {
+            // Merged: only that, its checks and review being over.
+            if pullRequest.isMerged {
+                Text(LiveFolderWording.merged)
+                    .foregroundStyle(GitHubColor.merged)
+                    .accessibilityHidden(true)
+            } else if let stack = pullRequest.stack {
                 HStack(spacing: 2) {
                     Octicon.stack.image(size: 11)
                     Text(LiveFolderWording.stackText(stack)).monospacedDigit()

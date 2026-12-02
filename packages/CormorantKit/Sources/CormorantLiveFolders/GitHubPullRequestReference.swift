@@ -6,7 +6,7 @@ import Foundation
 // A tab on a github.com pull request page (`/owner/repo/pull/12`, or any page under it: `/files`,
 // `/checks`) shows a dot on its favicon for how the pull request's checks stand, as a live folder's row
 // does. A pull request the live folder holds already has them; for the others, a few lookups ride along
-// in the live folder's own refresh (`GitHubClient.pullRequests(for:alsoCounting:checking:token:)`),
+// in the live folder's own refresh (`GitHubClient.pullRequests(for:alsoCounting:checking:following:token:)`),
 // never a request of their own: GitHub charges nothing more for them (single objects, no lists:
 // measured 2026-12-01, 3 points with or without 20 lookups).
 

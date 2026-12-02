@@ -45,12 +45,17 @@ public struct GitHubPullRequest: Identifiable, Hashable, Codable, Sendable {
     public var isWaitingOnMyReview: Bool
     /// The folder's filters that found it.
     public var matched: Set<GitHubSearch.Filter>
+    /// When it merged: a merged one stays in its folder a while (`LiveFolders.mergedRowLifetime`),
+    /// marked so, before it leaves. Nil while it's open.
+    public var mergedAt: Date?
+
+    public var isMerged: Bool { mergedAt != nil }
 
     public init(id: String, number: Int, title: String, url: URL, repository: String, author: String?,
                 authorIsBot: Bool = false, isDraft: Bool = false, updatedAt: Date,
                 reviewDecision: ReviewDecision? = nil, checks: Checks? = nil, stack: GitHubStack? = nil,
                 isWaitingOnMyReview: Bool = false, headCommit: String? = nil, lastReviewAt: Date? = nil,
-                matched: Set<GitHubSearch.Filter> = []) {
+                matched: Set<GitHubSearch.Filter> = [], mergedAt: Date? = nil) {
         self.id = id
         self.number = number
         self.title = title
@@ -67,6 +72,7 @@ public struct GitHubPullRequest: Identifiable, Hashable, Codable, Sendable {
         self.headCommit = headCommit
         self.lastReviewAt = lastReviewAt
         self.matched = matched
+        self.mergedAt = mergedAt
     }
 }
 
@@ -104,6 +110,11 @@ public struct GitHubPullRequestResults: Hashable, Sendable {
     public var lookedUp: Set<GitHubPullRequestReference> = []
     /// How the checks stand on each looked-up pull request that has them.
     public var checks: [GitHubPullRequestReference: GitHubPullRequest.Checks] = [:]
+    /// The looked-up pull requests that have merged.
+    public var merged: Set<GitHubPullRequestReference> = []
+    /// Of the pull requests asked after by ID (`following`, the ones the folder held), those that have
+    /// merged, with when: one that leaves the search's results this way is shown merged a while.
+    public var mergedAt: [String: Date] = [:]
 
     public init(pullRequests: [GitHubPullRequest] = [], login: String? = nil, rateLimit: GitHubRateLimit? = nil,
                 counts: [GitHubSearch.Filter: Int] = [:], truncated: Set<GitHubSearch.Filter> = [], failed: Set<GitHubSearch.Filter> = [], skipped: Int = 0,

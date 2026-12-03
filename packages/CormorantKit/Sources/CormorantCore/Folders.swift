@@ -271,6 +271,9 @@ extension BrowserState {
                 tab.pinnedURL = url
                 tab.pinnedTitle = tab.title.isEmpty ? nil : tab.title
                 tab.pinPlace = .list
+                // As `pin`: a live folder's row's tab, pinned, is a pin of its own.
+                tab.liveFolderID = nil
+                tab.liveFolderItemID = nil
             } else {
                 tab.kind = .today
                 tab.pinnedURL = nil

@@ -45,6 +45,9 @@ public final class BrowserStore {
     public private(set) var composesIncognito = false
     /// Incognito had tabs at the last state change, so its last one closing can be told apart.
     @ObservationIgnored private var incognitoWasOpen = false
+    /// The pinned lists live folders follow tabs or folders in, as of the last change
+    /// (`BrowserState.livePinnedOrders`): where to keep a live folder whose one goes.
+    @ObservationIgnored private var livePinnedOrders: [UUID: PinnedOrder] = [:]
     /// Manage Spaces is up, or asked for. Set by `showManageSpaces()` / `dismissManageSpaces()`
     /// (BrowserStore+Spaces.swift).
     public var showsManageSpaces = false
@@ -269,6 +272,7 @@ public final class BrowserStore {
         state = Self.uiTestingLaunchState(state, isFirstLaunch: isFirstUITestingLaunch)
         #endif
         isLoaded = true
+        livePinnedOrders = state.livePinnedOrders
         // Before anything below changes the state (archiving idle tabs): sync sees every change.
         startSyncIfOn()
         #if DEBUG
@@ -962,6 +966,10 @@ public final class BrowserStore {
     }
 
     private func stateDidChange() {
+        // A live folder whose tab or folder left the pinned list stays where it was among the rest.
+        // (Checked first: a mutating call on `state` tells every view reading it, even changing nothing.)
+        if state.liveFoldersKeepingPlaces(before: livePinnedOrders) != nil { state.keepLiveFolderPlaces(before: livePinnedOrders) }
+        livePinnedOrders = state.livePinnedOrders
         followSyncOutOfSight()
         releaseSessionsOnOtherProfiles()
         syncActiveSession()

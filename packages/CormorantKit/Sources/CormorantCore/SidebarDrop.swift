@@ -1,0 +1,303 @@
+import Foundation
+
+// MARK: - Dragging tabs and folders in a list of a Space's tabs
+//
+// The Mac's sidebar shows a Space's tiles, its pinned list and its other tabs, folders among them.
+// A drag lands before something as the list shows it (nil: last): reordering where it is, or moving
+// across, which pins (into the tiles or the pinned list, or a pinned folder) or unpins (down among
+// the other tabs, or into one of their folders). It never leaves its Space.
+//
+// Pins show in `tabs` order and the other tabs the other way (`listedTabs`), so "before" an
+// unpinned tab is after it in `tabs`.
+
+/// What's dragged: a tab (a tile, a row, a row in a folder), a folder with its tabs, or a live folder.
+public enum SidebarDrag: Hashable, Sendable {
+    case tab(UUID)
+    case folder(UUID)
+    case liveFolder(UUID)
+
+    public var id: UUID {
+        switch self {
+        case .tab(let id), .folder(let id), .liveFolder(let id): id
+        }
+    }
+}
+
+/// One entry of a Space's pinned list as it shows: a tab or folder, or a live folder.
+public enum PinnedEntry: Identifiable, Hashable, Sendable {
+    case item(SidebarItem)
+    case liveFolder(LiveFolder)
+
+    public var id: UUID {
+        switch self {
+        case .item(let item): item.id
+        case .liveFolder(let folder): folder.id
+        }
+    }
+
+    var isLive: Bool { if case .liveFolder = self { true } else { false } }
+}
+
+/// A Space's pinned list's tabs and folders in order, and each folder's tabs, as they were before a
+/// change (`BrowserState.livePinnedOrders`).
+public struct PinnedOrder: Equatable, Sendable {
+    public var items: [UUID]
+    public var members: [UUID: [UUID]]
+}
+
+/// Where a drag lands, named by what it goes before as the list shows it; nil for last.
+public enum SidebarDrop: Hashable, Sendable {
+    /// Among the tiles, before a tile.
+    case tiles(before: UUID?)
+    /// In the pinned list, before one of its tabs (not one in a folder), folders or live folders.
+    case pinnedList(before: UUID?)
+    /// Among the other tabs, before one of them (not one in a folder) or their folders.
+    case tabs(before: UUID?)
+    /// In the folder, before one of its tabs.
+    case folder(UUID, before: UUID?)
+
+    /// What it lands before, if anything.
+    var anchor: UUID? {
+        switch self {
+        case .tiles(let before), .pinnedList(let before), .tabs(let before), .folder(_, let before): before
+        }
+    }
+}
+
+extension BrowserState {
+    /// The Space's pinned list with its live folders, each live folder just after the tab or folder it
+    /// follows (`pinnedAfter`), else first; live folders after the same one in `liveFolders` order.
+    public func pinnedEntries(inSpace spaceID: UUID) -> [PinnedEntry] {
+        let items = pinnedList(inSpace: spaceID)
+        let live = liveFolders(inSpace: spaceID)
+        let ids = Set(items.map(\.id))
+        var entries = live.filter { $0.pinnedAfter.map { !ids.contains($0) } ?? true }.map(PinnedEntry.liveFolder)
+        for item in items {
+            entries.append(.item(item))
+            entries += live.filter { $0.pinnedAfter == item.id }.map(PinnedEntry.liveFolder)
+        }
+        return entries
+    }
+
+    /// Each Space's pinned list (its tabs and folders, and each folder's tabs) where a live folder
+    /// follows one of them: what `liveFoldersKeepingPlaces(before:)` needs from before a change.
+    public var livePinnedOrders: [UUID: PinnedOrder] {
+        var orders: [UUID: PinnedOrder] = [:]
+        for folder in liveFolders where folder.pinnedAfter != nil && orders[folder.spaceID] == nil {
+            let items = pinnedList(inSpace: folder.spaceID)
+            var members: [UUID: [UUID]] = [:]
+            for case .folder(let pinnedFolder, let tabs) in items { members[pinnedFolder.id] = tabs.map(\.id) }
+            orders[folder.spaceID] = PinnedOrder(items: items.map(\.id), members: members)
+        }
+        return orders
+    }
+
+    /// The live folders, each kept where it was in its Space's pinned list after a change took away
+    /// the tab or folder it followed, as `orders` (`livePinnedOrders` before the change) had them: a
+    /// tab put in a new folder in its place (New Folder), that folder; a folder ungrouped, the last of
+    /// its tabs; else (unpinned, put in another folder) the nearest one before it that's still there,
+    /// else first. One whose tab or folder `orders` didn't have (not synced here yet) is left as it is.
+    /// Nil when none moves.
+    public func liveFoldersKeepingPlaces(before orders: [UUID: PinnedOrder]) -> [LiveFolder]? {
+        var kept = liveFolders, moved = false
+        var shown: [UUID: Set<UUID>] = [:]
+        for index in kept.indices {
+            let spaceID = kept[index].spaceID
+            guard let anchor = kept[index].pinnedAfter, let order = orders[spaceID] else { continue }
+            let ids = shown[spaceID] ?? Set(pinnedList(inSpace: spaceID).map(\.id))
+            shown[spaceID] = ids
+            guard !ids.contains(anchor), let at = order.items.firstIndex(of: anchor) else { continue }
+            if let folderID = tab(anchor)?.folderID, ids.contains(folderID), !order.items.contains(folderID) {
+                kept[index].pinnedAfter = folderID
+            } else if let last = order.members[anchor]?.last(where: { ids.contains($0) }) {
+                kept[index].pinnedAfter = last
+            } else {
+                kept[index].pinnedAfter = order.items[..<at].last { ids.contains($0) }
+            }
+            moved = true
+        }
+        return moved ? kept : nil
+    }
+
+    /// Keeps the live folders in their places after a change (`liveFoldersKeepingPlaces(before:)`).
+    /// Returns whether any moved.
+    @discardableResult
+    public mutating func keepLiveFolderPlaces(before orders: [UUID: PinnedOrder]) -> Bool {
+        guard let kept = liveFoldersKeepingPlaces(before: orders) else { return false }
+        liveFolders = kept
+        return true
+    }
+
+    /// Whether `drop(_:at:)` would move it there: both of one Space; the place one that's there
+    /// (`anchor` a tab or folder of that place); a tab going among the pins that's pinned or can be
+    /// (`canPin`), an Incognito tab only among the other tabs; a folder only in the pinned list or
+    /// among the other tabs, into the pinned list only if a tab of it can be pinned; a live folder only
+    /// in the pinned list. Before itself is where it is: it can go there, and `drop` leaves it.
+    public func canDrop(_ drag: SidebarDrag, at drop: SidebarDrop) -> Bool {
+        guard let spaceID = spaceID(of: drag), isPlace(drop, inSpace: spaceID) else { return false }
+        switch drag {
+        case .tab(let tabID):
+            let tab = tab(tabID)!
+            guard !tab.isIncognito else {
+                if case .tabs = drop { return true }
+                return false
+            }
+            return !landsPinned(drop) || tab.isPinned || canPin(tabID)
+        case .folder(let folderID):
+            switch drop {
+            case .tiles, .folder: return false
+            case .tabs: return true
+            case .pinnedList:
+                return tabs.contains { $0.folderID == folderID && ($0.isPinned || canPin($0.id)) }
+            }
+        case .liveFolder:
+            if case .pinnedList = drop { return true }
+            return false
+        }
+    }
+
+    /// Moves the tab or folder there (`canDrop` says where it can go), pinning or unpinning as the
+    /// place is: pinned there on the page it's on, keeping its name; unpinned, counted as viewed now.
+    /// A folder's tabs that can't be pinned leave it, where it was. Returns whether it moved.
+    @discardableResult
+    public mutating func drop(_ drag: SidebarDrag, at drop: SidebarDrop, now: Date = .now) -> Bool {
+        guard drop.anchor != drag.id, canDrop(drag, at: drop), let spaceID = spaceID(of: drag) else { return false }
+        // The pinned list as it'll show, live folders among its tabs and folders.
+        var order = pinnedEntries(inSpace: spaceID).map { (id: $0.id, isLive: $0.isLive) }
+        // A live folder following a tab or folder that isn't here (not synced yet) keeps its place.
+        let itemsBefore = Set(order.filter { !$0.isLive }.map(\.id))
+        let unplaced = Set(liveFolders.filter { folder in
+            folder.id != drag.id && folder.pinnedAfter.map { !itemsBefore.contains($0) } == true
+        }.map(\.id))
+        order.removeAll { $0.id == drag.id }
+        var place = drop
+        if case .pinnedList(let before) = drop {
+            let at = before.flatMap { before in order.firstIndex { $0.id == before } } ?? order.endIndex
+            order.insert((drag.id, { if case .liveFolder = drag { true } else { false } }()), at: at)
+            // A tab or folder goes before the next tab or folder: live folders aren't in `tabs`.
+            place = .pinnedList(before: order[(at + 1)...].first { !$0.isLive }?.id)
+        }
+        if case .liveFolder = drag {} else { move(drag, to: place, now: now) }
+        // Each live folder after the tab or folder before it (gone ones aside), in that order.
+        let items = Set(pinnedList(inSpace: spaceID).map(\.id))
+        var after: UUID?, live: [UUID] = []
+        for entry in order {
+            if entry.isLive {
+                if !unplaced.contains(entry.id), let index = liveFolders.firstIndex(where: { $0.id == entry.id }),
+                   liveFolders[index].pinnedAfter != after {
+                    liveFolders[index].pinnedAfter = after
+                }
+                live.append(entry.id)
+            } else if items.contains(entry.id) {
+                after = entry.id
+            }
+        }
+        let slots = liveFolders.indices.filter { live.contains(liveFolders[$0].id) }
+        let byID = Dictionary(uniqueKeysWithValues: liveFolders.map { ($0.id, $0) })
+        for (slot, id) in zip(slots, live) where liveFolders[slot].id != id { liveFolders[slot] = byID[id]! }
+        return true
+    }
+
+    /// Moves a tab or folder there, out of the pinned list's live folders' way.
+    private mutating func move(_ drag: SidebarDrag, to drop: SidebarDrop, now: Date) {
+        let pinned = landsPinned(drop)
+        switch drag {
+        case .tab(let tabID):
+            let from = tabs.firstIndex { $0.id == tabID }!
+            var tab = tabs.remove(at: from)
+            if pinned, !tab.isPinned {
+                tab.kind = .pinned
+                tab.pinnedURL = tab.url
+                tab.pinnedTitle = tab.title.isEmpty ? nil : tab.title
+                // A live folder's row's tab, pinned, is a pin of its own: no longer the row's.
+                tab.liveFolderID = nil
+                tab.liveFolderItemID = nil
+            } else if !pinned, tab.isPinned {
+                tab.kind = .today
+                tab.pinnedURL = nil
+                tab.pinnedTitle = nil
+                tab.lastViewedAt = max(tab.lastViewedAt, now)
+            }
+            if case .folder(let folderID, _) = drop { tab.folderID = folderID } else { tab.folderID = nil }
+            if case .tiles = drop { tab.pinPlace = .tile } else { tab.pinPlace = pinned ? .list : .tile }
+            tabs.insert(tab, at: index(placing: drop, pinned: pinned) ?? from)
+        case .folder(let folderID):
+            if isPinnedFolder(folderID) != pinned { moveFolder(folderID, toPinned: pinned, now: now) }
+            guard let from = tabs.firstIndex(where: { $0.folderID == folderID }) else { return }
+            // Its tabs together, in the order they keep among themselves.
+            let block = tabs.filter { $0.folderID == folderID }
+            tabs.removeAll { $0.folderID == folderID }
+            tabs.insert(contentsOf: block, at: index(placing: drop, pinned: pinned) ?? min(from, tabs.endIndex))
+        case .liveFolder:
+            return
+        }
+        pruneFolders()
+    }
+
+    /// The Space of the dragged tab or folder.
+    public func spaceID(of drag: SidebarDrag) -> UUID? {
+        switch drag {
+        case .tab(let tabID): tab(tabID)?.spaceID
+        case .folder(let folderID): folder(folderID)?.spaceID
+        case .liveFolder(let folderID): liveFolder(folderID)?.spaceID
+        }
+    }
+
+    /// Whether what lands there is a pin.
+    private func landsPinned(_ drop: SidebarDrop) -> Bool {
+        switch drop {
+        case .tiles, .pinnedList: true
+        case .tabs: false
+        case .folder(let folderID, _): isPinnedFolder(folderID)
+        }
+    }
+
+    /// Whether the place is in the Space, and what it goes before is in that place.
+    private func isPlace(_ drop: SidebarDrop, inSpace spaceID: UUID) -> Bool {
+        if case .folder(let folderID, _) = drop, folder(folderID)?.spaceID != spaceID { return false }
+        guard let anchor = drop.anchor else { return true }
+        if let live = liveFolder(anchor) {
+            guard case .pinnedList = drop else { return false }
+            return live.spaceID == spaceID
+        }
+        if let anchorFolder = folder(anchor) {
+            guard anchorFolder.spaceID == spaceID else { return false }
+            switch drop {
+            case .pinnedList: return isPinnedFolder(anchor)
+            case .tabs: return !isPinnedFolder(anchor)
+            case .tiles, .folder: return false
+            }
+        }
+        guard let tab = tab(anchor), tab.spaceID == spaceID else { return false }
+        switch drop {
+        case .tiles: return tab.isPinned && tab.pinPlace == .tile
+        case .pinnedList: return tab.isPinned && tab.pinPlace == .list && tab.folderID == nil
+        case .tabs: return !tab.isPinned && tab.folderID == nil
+        case .folder(let folderID, _): return tab.folderID == folderID
+        }
+    }
+
+    /// Where in `tabs` what's dropped goes, with it out of `tabs`; nil when what it goes before has
+    /// gone with it (a folder it emptied), for it to stay where it was.
+    private func index(placing drop: SidebarDrop, pinned: Bool) -> Int? {
+        // A folder's tabs in `tabs`; a tab alone.
+        func indices(of id: UUID) -> [Int] {
+            tabs.indices.filter { tabs[$0].id == id || tabs[$0].folderID == id }
+        }
+        switch drop {
+        case .tiles(let before), .pinnedList(let before):
+            guard let before else { return tabs.endIndex }
+            return indices(of: before).first
+        case .tabs(let before):
+            // Last as listed is first in `tabs`; before one as listed is after its last in `tabs`.
+            guard let before else { return 0 }
+            return indices(of: before).last.map { $0 + 1 }
+        case .folder(let folderID, let before):
+            if let before {
+                return tabs.firstIndex { $0.id == before }.map { pinned ? $0 : $0 + 1 }
+            }
+            let members = tabs.indices.filter { tabs[$0].folderID == folderID }
+            return pinned ? members.last.map { $0 + 1 } : members.first
+        }
+    }
+}

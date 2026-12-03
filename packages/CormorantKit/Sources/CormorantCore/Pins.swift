@@ -230,6 +230,8 @@ extension BrowserState {
                         pinPlace: old.pinPlace, folderID: old.folderID)
         tabs[index] = fresh
         if activeTabID == tabID { activeTabID = fresh.id }
+        // Live folders that followed it follow it still.
+        for live in liveFolders.indices where liveFolders[live].pinnedAfter == tabID { liveFolders[live].pinnedAfter = fresh.id }
         return fresh
     }
 

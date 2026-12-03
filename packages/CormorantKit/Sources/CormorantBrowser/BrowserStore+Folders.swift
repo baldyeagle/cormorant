@@ -65,6 +65,15 @@ extension BrowserStore {
         changeState { $0.setFolderOpen(folderID, isOpen) }
     }
 
+    /// Moves a dragged tab or folder where it's dropped, pinning or unpinning it as the place is
+    /// (`BrowserState.drop(_:at:)`). Returns whether it moved.
+    @discardableResult
+    public func drop(_ drag: SidebarDrag, at target: SidebarDrop) -> Bool {
+        var moved = false
+        changeState { moved = $0.drop(drag, at: target) }
+        return moved
+    }
+
     /// Pins the folder into the pinned list, or unpins it among the other tabs.
     public func moveFolder(_ folderID: UUID, toPinned pinned: Bool) {
         changeState { $0.moveFolder(folderID, toPinned: pinned) }

@@ -198,8 +198,15 @@ public final class TabSession {
         configuration.applicationNameForUserAgent = applicationNameForUserAgent
         platform.configure(configuration)
         let contentController = WKUserContentController()
+        addPageScripts(to: contentController)
         configuration.userContentController = contentController
         return (configuration, contentController)
+    }
+
+    /// Scripts every page runs, whatever made its web view (`makeConfiguration`, or WebKit for
+    /// `window.open`). Not those that need the session: `init(tabID:blocking:webView:contentController:)`.
+    private static func addPageScripts(to contentController: WKUserContentController) {
+        contentController.addUserScript(CopyCommandScript.userScript)
     }
 
     /// The website data a profile's web views run on. The default profile has the app's default
@@ -236,6 +243,7 @@ public final class TabSession {
         if let supplied {
             configuration = supplied
             contentController = WKUserContentController()
+            Self.addPageScripts(to: contentController)
             configuration.userContentController = contentController
         } else {
             (configuration, contentController) = Self.makeConfiguration(profileID: profileID, platform: platform)

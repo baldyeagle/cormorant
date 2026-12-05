@@ -82,11 +82,13 @@ extension BrowserStore {
         showToast(Toast(icon: .space(destination), message: "Moved", spokenText: "Moved to \(destination.name)",
                         leadingAction: back, actions: [
             Toast.Action("Undo") { [weak self] in
-                self?.applyMove(of: tabID) {
-                    let moved = $0.moveTabBack(tabID, toSpace: from, wasActive: wasActive, lastViewedAt: viewedAt,
-                                               returningTo: left.id, pinnedBefore: pinnedBefore)
-                    if moved != nil, let folder { $0.rejoinFolder(tabID, folder) }
-                    return moved
+                self?.undoing {
+                    _ = self?.applyMove(of: tabID) {
+                        let moved = $0.moveTabBack(tabID, toSpace: from, wasActive: wasActive, lastViewedAt: viewedAt,
+                                                   returningTo: left.id, pinnedBefore: pinnedBefore)
+                        if moved != nil, let folder { $0.rejoinFolder(tabID, folder) }
+                        return moved
+                    }
                 }
             },
         ]))

@@ -156,6 +156,8 @@ extension BrowserState {
             folder.spaceID = liveFolders[index].spaceID
         }
         let movedSpace = folder.spaceID != liveFolders[index].spaceID
+        // In another Space it follows nothing of this one's: first there until moved.
+        if movedSpace { folder.pinnedAfter = nil }
         liveFolders[index] = folder
         // Its rows' tabs stay where they are, as ordinary tabs: the folder has gone to another Space.
         if movedSpace { releaseLiveFolderTabs(id, keeping: []) }

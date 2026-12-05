@@ -96,7 +96,7 @@ public struct SidebarDropPlan: Equatable, Sendable {
 /// frame). Level with the tiles, before the tile whose left half it's on, or after the one whose right
 /// half it's on; over the slot, where the slot is. Over a row, before it in its top
 /// half, after it in its bottom half; over a folder's middle half (a tab dragged), into the folder.
-/// A dragged folder treats any folder with its tabs as one row. Above or between rows, the nearest
+/// A dragged folder or live folder treats any folder with its tabs as one row. Above or between rows, the nearest
 /// one's edge; in the space under the list, last among the other tabs.
 public enum SidebarDropLayout {
     public static func plan(at point: CGPoint, rows: [(row: SidebarDropRow, frame: CGRect)], dragging: SidebarDrag,
@@ -182,10 +182,10 @@ public enum SidebarDropLayout {
         return nil
     }
 
-    /// For a dragged folder, each folder and its tabs as one row (it can't go into one).
+    /// For a dragged folder or live folder, each folder and its tabs as one row (neither goes into one).
     private static func listRows(_ rows: [(row: SidebarDropRow, frame: CGRect)],
                                  dragging: SidebarDrag) -> [(row: SidebarDropRow, frame: CGRect)] {
-        guard case .folder = dragging else { return rows }
+        if case .tab = dragging { return rows }
         var merged: [(row: SidebarDropRow, frame: CGRect)] = []
         for entry in rows {
             if case .inFolder = entry.row, let last = merged.last {

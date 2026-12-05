@@ -115,8 +115,9 @@ private struct SpacePage: View {
         let context = SidebarContext(store: store, editor: editor, drops: drops, shownTabID: composing ? nil : front?.id)
         let tiles = store.state.tilePins(inSpace: spaceID)
         // Live folders among the pinned list, while the source's switch is on.
-        let pinned = store.pinnedEntries(inSpace: spaceID, shown: liveFolders)
-        let listed = store.listedItems(inSpace: spaceID)
+        // A folder sprung open during a drag shows open.
+        let pinned = store.pinnedEntries(inSpace: spaceID, shown: liveFolders).map(drops.showing)
+        let listed = store.listedItems(inSpace: spaceID).map(drops.showing)
         // While a drag is over the list, a place for the first tile and room for the pinned list's
         // first row show if it can go there.
         let drag = drops.isOver ? drops.dragging : nil

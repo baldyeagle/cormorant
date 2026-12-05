@@ -42,7 +42,7 @@ extension BrowserStore {
         guard let undo else { return }
         showToast(Toast(icon: .symbol("pin.slash"), message: "Unpinned", actions: [
             Toast.Action("Undo") { [weak self] in
-                self?.changeState { $0.undoUnpin(undo) }
+                self?.undoing { self?.changeState { $0.undoUnpin(undo) } }
             },
         ], tabID: tabID))
     }

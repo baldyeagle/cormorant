@@ -43,6 +43,19 @@ public enum PinnedEntry: Identifiable, Hashable, Sendable {
 public struct PinnedOrder: Equatable, Sendable {
     public var items: [UUID]
     public var members: [UUID: [UUID]]
+    /// Each pin's page and age, which a pin closed keeps (`resetPin`, a new ID).
+    var pins: [UUID: Pin]
+
+    struct Pin: Hashable, Sendable {
+        let createdAt: Date
+        let url: URL?
+    }
+}
+
+/// A live folder moved off the tab or folder it followed (`from`), which went, onto another (`to`).
+public struct LiveFolderDisplacement: Equatable, Sendable {
+    let from: UUID
+    let to: UUID?
 }
 
 /// Where a drag lands, named by what it goes before as the list shows it; nil for last.
@@ -80,52 +93,101 @@ extension BrowserState {
     }
 
     /// Each Space's pinned list (its tabs and folders, and each folder's tabs) where a live folder
-    /// follows one of them: what `liveFoldersKeepingPlaces(before:)` needs from before a change.
+    /// follows one of them: what `liveFolderPlaces(before:displaced:)` needs from before a change.
     public var livePinnedOrders: [UUID: PinnedOrder] {
         var orders: [UUID: PinnedOrder] = [:]
         for folder in liveFolders where folder.pinnedAfter != nil && orders[folder.spaceID] == nil {
             let items = pinnedList(inSpace: folder.spaceID)
             var members: [UUID: [UUID]] = [:]
-            for case .folder(let pinnedFolder, let tabs) in items { members[pinnedFolder.id] = tabs.map(\.id) }
-            orders[folder.spaceID] = PinnedOrder(items: items.map(\.id), members: members)
+            var pins: [UUID: PinnedOrder.Pin] = [:]
+            for item in items {
+                switch item {
+                case .folder(let pinnedFolder, let tabs): members[pinnedFolder.id] = tabs.map(\.id)
+                // (As `resetPin` keeps it.)
+                case .tab(let tab): pins[tab.id] = PinnedOrder.Pin(createdAt: tab.createdAt, url: tab.pinnedURL ?? tab.url)
+                }
+            }
+            orders[folder.spaceID] = PinnedOrder(items: items.map(\.id), members: members, pins: pins)
         }
         return orders
     }
 
-    /// The live folders, each kept where it was in its Space's pinned list after a change took away
-    /// the tab or folder it followed, as `orders` (`livePinnedOrders` before the change) had them: a
-    /// tab put in a new folder in its place (New Folder), that folder; a folder ungrouped, the last of
-    /// its tabs; else (unpinned, put in another folder) the nearest one before it that's still there,
-    /// else first. One whose tab or folder `orders` didn't have (not synced here yet) is left as it is.
-    /// Nil when none moves.
-    public func liveFoldersKeepingPlaces(before orders: [UUID: PinnedOrder]) -> [LiveFolder]? {
-        var kept = liveFolders, moved = false
-        var shown: [UUID: Set<UUID>] = [:]
-        for index in kept.indices {
-            let spaceID = kept[index].spaceID
-            guard let anchor = kept[index].pinnedAfter, let order = orders[spaceID] else { continue }
-            let ids = shown[spaceID] ?? Set(pinnedList(inSpace: spaceID).map(\.id))
-            shown[spaceID] = ids
-            guard !ids.contains(anchor), let at = order.items.firstIndex(of: anchor) else { continue }
-            if let folderID = tab(anchor)?.folderID, ids.contains(folderID), !order.items.contains(folderID) {
-                kept[index].pinnedAfter = folderID
-            } else if let last = order.members[anchor]?.last(where: { ids.contains($0) }) {
-                kept[index].pinnedAfter = last
-            } else {
-                kept[index].pinnedAfter = order.items[..<at].last { ids.contains($0) }
-            }
-            moved = true
+    /// Where each live folder goes after a change, to stay where it was in its Space's pinned list
+    /// when the tab or folder it followed has gone from it, as `orders` (`livePinnedOrders` before
+    /// the change) had them:
+    /// - a pin closed (back on its page as a new tab, `resetPin`; on another device too, coming in by
+    ///   sync): that tab, the one with the pin's page and age;
+    /// - a tab put in a new folder in its place (New Folder): that folder;
+    /// - a folder ungrouped: the last of its tabs;
+    /// - else (unpinned, put in another folder, closed): the nearest one before it that's still
+    ///   there, else first; and `displaced` remembers it, last on top, so an undo (`undoing`) that
+    ///   brings it back just after the one the live folder follows now puts the live folder back
+    ///   after it. Back any other way, or anywhere else, it's forgotten.
+    /// One whose tab or folder `orders` didn't have (not synced here yet) is left as it is. Returns
+    /// the live folders that move, with what each now follows, and what's still `displaced`.
+    public func liveFolderPlaces(before orders: [UUID: PinnedOrder], displaced: [UUID: [LiveFolderDisplacement]],
+                                 undoing: Bool = false)
+        -> (moves: [UUID: UUID?], displaced: [UUID: [LiveFolderDisplacement]]) {
+        var moves: [UUID: UUID?] = [:], stillDisplaced: [UUID: [LiveFolderDisplacement]] = [:]
+        var lists: [UUID: [UUID]] = [:]
+        func list(_ spaceID: UUID) -> [UUID] {
+            if let ids = lists[spaceID] { return ids }
+            let ids = pinnedList(inSpace: spaceID).map(\.id)
+            lists[spaceID] = ids
+            return ids
         }
-        return moved ? kept : nil
+        for folder in liveFolders {
+            // What it remembers, only while it still follows what it was last moved onto.
+            var away = displaced[folder.id].flatMap { $0.last?.to == folder.pinnedAfter ? $0 : nil } ?? []
+            var after = folder.pinnedAfter
+            if !away.isEmpty {
+                let ids = list(folder.spaceID)
+                if undoing {
+                    while let last = away.last, let at = ids.firstIndex(of: last.from) {
+                        away.removeLast()
+                        let place = after.flatMap { ids.firstIndex(of: $0) }.map { $0 + 1 } ?? 0
+                        guard at == place else { away = []; break }
+                        after = last.from
+                    }
+                } else {
+                    away.removeAll { ids.contains($0.from) }
+                    if away.last?.to != after { away = [] }
+                }
+            }
+            defer { if !away.isEmpty { stillDisplaced[folder.id] = away } }
+            // (Not `moves[id] = after`: a nil there would take the move out, not move it first.)
+            if after != folder.pinnedAfter { moves.updateValue(after, forKey: folder.id) }
+            guard let anchor = after, let order = orders[folder.spaceID] else { continue }
+            let ids = list(folder.spaceID)
+            guard !ids.contains(anchor), let at = order.items.firstIndex(of: anchor) else { continue }
+            let pin = order.pins[anchor]
+            let now: UUID?
+            if let pin, let reset = pinnedList(inSpace: folder.spaceID).lazy.compactMap({ item -> UUID? in
+                guard case .tab(let tab) = item, !order.items.contains(tab.id), tab.createdAt == pin.createdAt,
+                      tab.pinnedURL == pin.url else { return nil }
+                return tab.id
+            }).first {
+                now = reset
+            } else if let folderID = tab(anchor)?.folderID, ids.contains(folderID), !order.items.contains(folderID) {
+                now = folderID
+            } else if let last = order.members[anchor]?.last(where: { ids.contains($0) }) {
+                now = last
+            } else {
+                now = order.items[..<at].last { ids.contains($0) }
+                away.append(LiveFolderDisplacement(from: anchor, to: now))
+            }
+            moves.updateValue(now, forKey: folder.id)
+            // Still in its place, under another name: what it remembers follows that.
+            if let last = away.last, last.to == anchor { away[away.count - 1] = LiveFolderDisplacement(from: last.from, to: now) }
+        }
+        return (moves, stillDisplaced)
     }
 
-    /// Keeps the live folders in their places after a change (`liveFoldersKeepingPlaces(before:)`).
-    /// Returns whether any moved.
-    @discardableResult
-    public mutating func keepLiveFolderPlaces(before orders: [UUID: PinnedOrder]) -> Bool {
-        guard let kept = liveFoldersKeepingPlaces(before: orders) else { return false }
-        liveFolders = kept
-        return true
+    /// Moves live folders to follow what `liveFolderPlaces(before:displaced:)` says.
+    public mutating func placeLiveFolders(_ moves: [UUID: UUID?]) {
+        for index in liveFolders.indices {
+            if let after = moves[liveFolders[index].id] { liveFolders[index].pinnedAfter = after }
+        }
     }
 
     /// Whether `drop(_:at:)` would move it there: both of one Space; the place one that's there

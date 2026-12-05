@@ -263,10 +263,13 @@ import Testing
             }
         }
         // As the store does around each change.
-        func change(_ body: (inout BrowserState) -> Void) {
+        var displaced: [UUID: [LiveFolderDisplacement]] = [:]
+        func change(undoing: Bool = false, _ body: (inout BrowserState) -> Void) {
             let orders = state.livePinnedOrders
             body(&state)
-            state.keepLiveFolderPlaces(before: orders)
+            let places = state.liveFolderPlaces(before: orders, displaced: displaced, undoing: undoing)
+            displaced = places.displaced
+            state.placeLiveFolders(places.moves)
         }
         #expect(pinned() == ["C", "D", "PRs", "E"])
 
@@ -276,13 +279,46 @@ import Testing
         let freshD = try #require(state.pinnedList(inSpace: Space.defaultID)[1].tabs.first)
         #expect(state.liveFolder(live)?.pinnedAfter == freshD.id)
 
-        // Unpinned, it follows the one before.
+        // Unpinned, it follows the one before; the unpin undone, it follows it again.
+        var unpinned: UnpinnedTab?
+        change { unpinned = $0.unpin(tabID: freshD.id) }
+        #expect(pinned() == ["C", "PRs", "E"])
+        let undo = try #require(unpinned)
+        change(undoing: true) { $0.undoUnpin(undo) }
+        #expect(pinned() == ["C", "D", "PRs", "E"])
+
+        // Two unpinned, then undone last first: back after each in turn.
+        var unpinnedD: UnpinnedTab?, unpinnedC: UnpinnedTab?
+        change { unpinnedD = $0.unpin(tabID: freshD.id) }
+        change { unpinnedC = $0.unpin(tabID: c.id) }
+        #expect(pinned() == ["PRs", "E"])
+        let undoC = try #require(unpinnedC), undoD = try #require(unpinnedD)
+        change(undoing: true) { $0.undoUnpin(undoC) }
+        #expect(pinned() == ["C", "PRs", "E"])
+        change(undoing: true) { $0.undoUnpin(undoD) }
+        #expect(pinned() == ["C", "D", "PRs", "E"])
+
+        // Unpinned, then dragged back in after the live folder: that's where it goes.
         change { _ = $0.unpin(tabID: freshD.id) }
         #expect(pinned() == ["C", "PRs", "E"])
+        change { $0.drop(.tab(freshD.id), at: .pinnedList(before: e.id)) }
+        #expect(pinned() == ["C", "PRs", "D", "E"])
+        change { $0.drop(.tab(freshD.id), at: .tabs(before: nil)) }
+        #expect(pinned() == ["C", "PRs", "E"])
+
+        // The pin it follows closed on another device: by sync, a new tab in its place, the live folder
+        // unchanged (as from an older build, or before its own record comes): it follows the new tab.
+        var other = state
+        _ = other.resetPin(c.id)
+        let synced = other.tabs
+        change { $0.tabs = synced }
+        #expect(pinned() == ["C", "PRs", "E"])
+        let freshC = try #require(state.pinnedList(inSpace: Space.defaultID).first?.tabs.first)
+        #expect(freshC.id != c.id && state.liveFolder(live)?.pinnedAfter == freshC.id)
 
         // Put in a new folder in its place, it's followed as that folder.
         var folder: Folder?
-        change { folder = $0.newFolder(with: c.id, name: "Work") }
+        change { folder = $0.newFolder(with: freshC.id, name: "Work") }
         let work = try #require(folder)
         #expect(pinned() == ["C", "PRs", "E"])
         #expect(state.liveFolder(live)?.pinnedAfter == work.id)
@@ -292,14 +328,14 @@ import Testing
         change { $0.ungroupFolder(work.id) }
         #expect(pinned() == ["C", "E", "PRs"])
         // Another leaving doesn't move it.
-        change { _ = $0.unpin(tabID: c.id) }
+        change { _ = $0.unpin(tabID: freshC.id) }
         #expect(pinned() == ["E", "PRs"])
 
         // What it follows unknown here (not synced yet): left as it is.
         var orders = state.livePinnedOrders
         orders[Space.defaultID]?.items.removeAll()
         state.liveFolders[0].pinnedAfter = UUID()
-        #expect(state.liveFoldersKeepingPlaces(before: orders) == nil)
+        #expect(state.liveFolderPlaces(before: orders, displaced: [:], undoing: true).moves.isEmpty)
         _ = f
     }
 
@@ -421,6 +457,8 @@ import Testing
         #expect(drop(atY: 150, dragging: dragging) == .pinnedList(before: folder))
         #expect(drop(atY: 200, dragging: dragging) == .pinnedList(before: nil), "lower half of the folder and its tabs")
         #expect(drop(atY: 300, dragging: dragging) == .tabs(before: l1))
+        // A live folder too: over an open folder's tabs, after the folder, not in it.
+        #expect(drop(atY: 200, dragging: .liveFolder(UUID())) == .pinnedList(before: nil))
     }
 
     @Test func emptyPlacesTakeWhateverLandsOnThem() {

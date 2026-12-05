@@ -76,12 +76,26 @@ final class SidebarDropState {
     /// the list scrolls.
     @ObservationIgnored private var frames: [SidebarDropRow.Key: [UUID: (order: Int, frame: CGRect)]] = [:]
     @ObservationIgnored private var appearances = 0
-    /// When and where the last tick on the trackpad was.
-    @ObservationIgnored var lastTick: (at: ContinuousClock.Instant, location: CGPoint)?
+    /// When the last tick on the trackpad was.
+    @ObservationIgnored var lastTick: ContinuousClock.Instant?
+    /// Where the pointer was as the drop target was last worked out.
+    @ObservationIgnored var lastLocation: CGPoint?
     /// Opens a closed folder held under the drag.
     @ObservationIgnored private var springing: (folderID: UUID, task: Task<Void, Never>)?
-    /// Folders the drag opened, closed again once it's gone from the list unless it landed in one.
-    @ObservationIgnored private var sprung: [UUID] = []
+    /// Closed folders shown open while the drag is in them (sprung open), never opened for good
+    /// (that's saved and synced) unless the drag lands in one.
+    var springOpen: Set<UUID> = []
+
+    /// The tab or folder as the list shows it during the drag: a folder sprung open, open.
+    func showing(_ item: SidebarItem) -> SidebarItem {
+        guard case .folder(var folder, let tabs) = item, !folder.isOpen, springOpen.contains(folder.id) else { return item }
+        folder.isOpen = true
+        return .folder(folder, tabs: tabs)
+    }
+
+    func showing(_ entry: PinnedEntry) -> PinnedEntry {
+        if case .item(let item) = entry { .item(showing(item)) } else { entry }
+    }
 
     /// The tab, folder or live folder whose row or tile is at `point` in the list, the innermost if
     /// more than one (a live folder's whole section holds its header).
@@ -119,31 +133,30 @@ final class SidebarDropState {
     }
 
     /// The drag has left the list (it may come back): nothing shows; the folders it opened close.
-    func leave(store: BrowserStore?) {
+    func leave() {
         pointer = nil
         lastTick = nil
+        lastLocation = nil
         plan = nil
         isOver = false
         springing?.task.cancel()
         springing = nil
-        closeSprung(except: nil, store: store)
+        closeSprung(keeping: [])
     }
 
-    /// The drag is over: dropped (`into`: the folder it went in, left open), or let go.
+    /// The drag is over: dropped (`into`: the folder it went in, which stays open), or let go.
     func end(store: BrowserStore? = nil, into folderID: UUID? = nil) {
-        closeSprung(except: folderID, store: store)
-        leave(store: store)
+        if let folderID, springOpen.contains(folderID) { store?.setFolderOpen(folderID, true) }
+        leave()
         dragging = nil
         draggingPress = nil
     }
 
-    private func closeSprung(except folderID: UUID?, store: BrowserStore?) {
-        let closing = sprung.filter { $0 != folderID }
-        sprung = []
-        guard let store, !closing.isEmpty else { return }
-        withAnimation(.snappy(duration: 0.22)) {
-            for id in closing { store.setFolderOpen(id, false) }
-        }
+    /// Closes the folders sprung open but those.
+    func closeSprung(keeping kept: Set<UUID>) {
+        let open = springOpen.intersection(kept)
+        guard open != springOpen else { return }
+        withAnimation(.snappy(duration: 0.22)) { springOpen = open }
     }
 
     /// Opens the folder if the drag stays on it for a moment.
@@ -155,8 +168,7 @@ final class SidebarDropState {
         let task = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(600))
             guard !Task.isCancelled, let self, plan?.springLoads == folderID else { return }
-            sprung.append(folderID)
-            withAnimation(.snappy(duration: 0.22)) { store.setFolderOpen(folderID, true) }
+            _ = withAnimation(.snappy(duration: 0.22)) { springOpen.insert(folderID) }
         }
         springing = (folderID, task)
     }
@@ -206,7 +218,7 @@ struct SidebarDropDelegate: DropDelegate {
         #if DEBUG
         SidebarDropState.log.notice("Drag left the list at \(info.location.y, privacy: .public)")
         #endif
-        drops.leave(store: store)
+        drops.leave()
     }
 
     func performDrop(info: DropInfo) -> Bool {
@@ -274,17 +286,24 @@ struct SidebarDropDelegate: DropDelegate {
         // gap, the tiles' gap to another place, a folder lit. Only for the pointer's own moves (not the
         // list reflowing under it, as the tiles' gap closes) and not closer than 70 ms, which the
         // trackpad gives as one buzz: crossing a folder fast passes three places in as many frames.
-        if let drop = plan?.drop, drop != drops.plan?.drop {
+        let moved = drops.lastLocation != drops.location
+        drops.lastLocation = drops.location
+        if let drop = plan?.drop, drop != drops.plan?.drop, moved {
             let now = ContinuousClock.now
-            let location = drops.location
-            if drops.lastTick.map({ $0.location != location && now - $0.at >= .milliseconds(70) }) ?? true {
+            if drops.lastTick.map({ now - $0 >= .milliseconds(70) }) ?? true {
                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-                drops.lastTick = (now, location)
+                drops.lastTick = now
                 #if DEBUG
-                SidebarDropState.log.notice("Tick: \(String(describing: drop), privacy: .public) at \(location.y, privacy: .public)")
+                SidebarDropState.log.notice("Tick: \(String(describing: drop), privacy: .public) at \(drops.location.y, privacy: .public)")
                 #endif
             }
         }
+        // A folder sprung open closes once the drag's gone from it.
+        drops.closeSprung(keeping: Set(drops.springOpen.filter { id in
+            if plan?.springLoads == id { return true }
+            if case .folder(id, _) = plan?.drop { return true }
+            return false
+        }))
         if drops.plan != plan { drops.plan = plan }
         drops.springLoad(plan?.springLoads, store: store)
     }
@@ -298,8 +317,8 @@ struct SidebarDropDelegate: DropDelegate {
     /// The Space's rows as drawn now, in order, with their frames.
     private func rows() -> [(row: SidebarDropRow, frame: CGRect)] {
         let rows = SidebarDropRow.rows(tiles: store.state.tilePins(inSpace: spaceID),
-                                       pinned: store.pinnedEntries(inSpace: spaceID, shown: liveFolders),
-                                       listed: store.listedItems(inSpace: spaceID))
+                                       pinned: store.pinnedEntries(inSpace: spaceID, shown: liveFolders).map(drops.showing),
+                                       listed: store.listedItems(inSpace: spaceID).map(drops.showing))
         // Rows not drawn (an empty place while it doesn't show) have no frame.
         return rows.compactMap { row in drops.frame(of: row.key).map { (row, $0) } }
     }

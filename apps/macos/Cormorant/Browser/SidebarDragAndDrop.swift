@@ -44,7 +44,7 @@ final class SidebarDropState {
     }
 
     /// The coordinate space of a Space page's list (its scroll view), rows' frames and the pointer.
-    static let space = "SidebarDrop"
+    nonisolated static let space = "SidebarDrop"
     static let log = Logger(subsystem: "dev.baldyeagle.cormorant", category: "SidebarDrop")
 
     /// What the drag over the list carries; kept as it leaves the list and comes back.

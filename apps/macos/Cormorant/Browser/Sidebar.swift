@@ -105,45 +105,78 @@ private struct SpacePage: View {
     let store: BrowserStore
     let commands: WindowCommands
     @State private var editor = SidebarEditor()
+    @State private var drops = SidebarDropState()
     @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
         let isActive = spaceID == store.state.activeSpaceID
         let front = isActive ? store.activeTab : store.state.tabs(inSpace: spaceID).first
         let composing = isActive && store.isComposingNewTab
-        let context = SidebarContext(store: store, editor: editor, shownTabID: composing ? nil : front?.id)
+        let context = SidebarContext(store: store, editor: editor, drops: drops, shownTabID: composing ? nil : front?.id)
         let tiles = store.state.tilePins(inSpace: spaceID)
-        let pinned = store.state.pinnedList(inSpace: spaceID)
-        let listed = store.listedItems(inSpace: spaceID)
-        // At the top of the pinned list, while the source's switch is on.
-        let live = store.state.liveFolders(inSpace: spaceID).filter(liveFolders.isEnabled)
-        let hasPinnedList = !pinned.isEmpty || !live.isEmpty
+        // Live folders among the pinned list, while the source's switch is on.
+        // A folder sprung open during a drag shows open.
+        let pinned = store.pinnedEntries(inSpace: spaceID, shown: liveFolders).map(drops.showing)
+        let listed = store.listedItems(inSpace: spaceID).map(drops.showing)
+        // While a drag is over the list, a place for the first tile and room for the pinned list's
+        // first row show if it can go there.
+        let drag = drops.isOver ? drops.dragging : nil
+        let emptyTiles = tiles.isEmpty && drag.map { store.state.canDrop($0, at: .tiles(before: nil)) } == true
+        let emptyPinnedList = pinned.isEmpty && drag.map { store.state.canDrop($0, at: .pinnedList(before: nil)) } == true
+        let showsTiles = !tiles.isEmpty || emptyTiles
+        let showsPinnedList = !pinned.isEmpty || emptyPinnedList
         VStack(alignment: .leading, spacing: 0) {
             HostField(store: store, commands: commands, tab: front, isActive: isActive)
             ScrollView {
                 VStack(spacing: 2) {
                     if !tiles.isEmpty {
                         TileGrid(tiles: tiles, context: context)
-                            .padding(.bottom, hasPinnedList ? 4 : 0)
-                        if hasPinnedList { SidebarLine() }
+                            .padding(.bottom, showsPinnedList ? 4 : 0)
+                    } else if emptyTiles {
+                        EmptyTileSlot(drag: drag, context: context)
+                            .padding(.bottom, showsPinnedList ? 4 : 0)
                     }
-                    ForEach(live) { folder in
-                        LiveFolderSection(folder: folder, context: context, isActivePage: isActive)
+                    if showsTiles && showsPinnedList { SidebarLine() }
+                    if emptyPinnedList {
+                        // Room for the line between the two lines.
+                        Color.clear
+                            .frame(height: 14)
+                            .sidebarDropRow(.emptyPinnedList, in: drops)
                     }
-                    ForEach(pinned) { item in
-                        SidebarItemRows(item: item, context: context)
+                    ForEach(pinned) { entry in
+                        switch entry {
+                        case .liveFolder(let folder):
+                            LiveFolderSection(folder: folder, context: context, isActivePage: isActive)
+                                .sidebarDropRow(.pinned(folder.id, isFolder: false, isOpen: false), in: drops)
+                        case .item(let item):
+                            SidebarItemRows(item: item, pinned: true, context: context)
+                        }
                     }
-                    if !tiles.isEmpty || hasPinnedList { SidebarLine() }
+                    if showsTiles || showsPinnedList { SidebarLine() }
                     NewTabRow(store: store, isComposing: composing)
+                        .sidebarDropRow(.newTab, in: drops)
                     ForEach(listed) { item in
-                        SidebarItemRows(item: item, context: context)
+                        SidebarItemRows(item: item, pinned: false, context: context)
                             .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                     }
                 }
                 .padding(.top, 12)
                 .animation(.snappy(duration: 0.2), value: rowKey(tiles: tiles, pinned: pinned, listed: listed))
+                .animation(.snappy(duration: 0.2), value: drops.isOver)
             }
             .scrollIndicators(.never)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { drops.listFrame = $0 }
+            .coordinateSpace(.named(SidebarDropState.space))
+            .overlay {
+                if drops.isOver, let indicator = drops.plan?.indicator {
+                    SidebarDropIndicator(indicator: indicator)
+                        .allowsHitTesting(false)
+                }
+                SidebarDragGhost(drops: drops, store: store)
+                    .allowsHitTesting(false)
+            }
+            .onDrop(of: [.cormorantSidebarItem], delegate: SidebarDropDelegate(store: store, spaceID: spaceID, drops: drops,
+                                                                                 liveFolders: liveFolders))
         }
         .padding(.horizontal, 10)
         .environment(\.spaceTint, (store.state.space(spaceID)?.color ?? .teal).color)
@@ -151,13 +184,20 @@ private struct SpacePage: View {
         // (from another app, or from another of this app's windows) only do that. As with the buttons
         // around them, that first click also acts: picks the tab, opens the folder, edits the address.
         .allowsWindowActivationEvents()
+        .onAppear {
+            _ = SidebarDropState.pressMonitor
+            #if DEBUG
+            SidebarDropState.pages[spaceID] = drops
+            #endif
+        }
         .allowsHitTesting(isActive)
         .accessibilityHidden(!isActive)
     }
 
     /// Changes when a row comes, goes or moves, or a folder opens or closes.
-    private func rowKey(tiles: [CormorantCore.Tab], pinned: [SidebarItem], listed: [SidebarItem]) -> [UUID] {
-        tiles.map(\.id) + (pinned + listed).flatMap { item -> [UUID] in
+    private func rowKey(tiles: [CormorantCore.Tab], pinned: [PinnedEntry], listed: [SidebarItem]) -> [UUID] {
+        let items = pinned.compactMap { entry -> SidebarItem? in if case .item(let item) = entry { item } else { nil } }
+        return tiles.map(\.id) + pinned.map(\.id) + (items + listed).flatMap { item -> [UUID] in
             guard case .folder(let folder, let tabs) = item else { return [item.id] }
             return [folder.id] + (folder.isOpen ? tabs.map(\.id) : [])
         }

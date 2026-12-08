@@ -5,7 +5,8 @@ import Foundation
 // A live folder is a pinned folder whose rows come from elsewhere (GitHub's pull requests) instead of
 // from tabs. What syncs is its definition: name, icon, Space, what it shows, and the pull requests
 // hidden from it. What it currently holds is fetched by each device on its own and kept in that
-// device's cache, never in the state. A live folder shows at the top of its Space's pinned list.
+// device's cache, never in the state. A live folder shows in its Space's pinned list just after the
+// tab or folder it follows (`pinnedAfter`), else at the top.
 
 /// Where a live folder's rows come from.
 public enum LiveFolderSource: Hashable, Codable, Sendable {
@@ -29,9 +30,11 @@ public struct LiveFolder: Identifiable, Hashable, Codable, Sendable {
     /// Rows hidden from it, by their source's ID.
     public var hidden: [HiddenPullRequest]
     public let createdAt: Date
+    /// The tab or folder of the pinned list it shows just after; nil (or one no longer there): first.
+    public var pinnedAfter: UUID?
 
     public init(id: UUID = UUID(), spaceID: UUID, name: String, icon: String? = nil, source: LiveFolderSource,
-                hidden: [HiddenPullRequest] = [], createdAt: Date = .now) {
+                hidden: [HiddenPullRequest] = [], createdAt: Date = .now, pinnedAfter: UUID? = nil) {
         self.id = id
         self.spaceID = spaceID
         self.name = name
@@ -39,6 +42,7 @@ public struct LiveFolder: Identifiable, Hashable, Codable, Sendable {
         self.source = source
         self.hidden = hidden
         self.createdAt = createdAt
+        self.pinnedAfter = pinnedAfter
     }
 
     public static let defaultGitHubName = "Pull Requests"
@@ -53,7 +57,8 @@ public struct LiveFolder: Identifiable, Hashable, Codable, Sendable {
             source: try container.decode(LiveFolderSource.self, forKey: .source),
             // Hides this build can't read cost the hides, not the folder.
             hidden: (try? container.decodeIfPresent([HiddenPullRequest].self, forKey: .hidden)) ?? [],
-            createdAt: try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast
+            createdAt: try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast,
+            pinnedAfter: try? container.decodeIfPresent(UUID.self, forKey: .pinnedAfter)
         )
     }
 }
@@ -151,6 +156,8 @@ extension BrowserState {
             folder.spaceID = liveFolders[index].spaceID
         }
         let movedSpace = folder.spaceID != liveFolders[index].spaceID
+        // In another Space it follows nothing of this one's: first there until moved.
+        if movedSpace { folder.pinnedAfter = nil }
         liveFolders[index] = folder
         // Its rows' tabs stay where they are, as ordinary tabs: the folder has gone to another Space.
         if movedSpace { releaseLiveFolderTabs(id, keeping: []) }

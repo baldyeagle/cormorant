@@ -16,6 +16,7 @@ final class SidebarEditor {
 struct SidebarContext {
     let store: BrowserStore
     let editor: SidebarEditor
+    let drops: SidebarDropState
     /// The tab the Space shows, highlighted, unless a new tab is being composed.
     let shownTabID: UUID?
 }
@@ -26,11 +27,49 @@ struct TileGrid: View {
     let context: SidebarContext
 
     var body: some View {
+        let cells = Self.cells(tiles: tiles, drops: context.drops)
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 7), count: 3), spacing: 7) {
-            ForEach(tiles) { tab in
-                Tile(tab: tab, context: context)
+            ForEach(cells) { cell in
+                switch cell {
+                case .tile(let tab):
+                    Tile(tab: tab, context: context)
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { context.drops.tileSize = $0 }
+                        .sidebarDropRow(.tile(tab.id), in: context.drops)
+                        .sidebarDrag(.tab(tab.id))
+                case .slot:
+                    // A gap where it goes, as Arc leaves; what's dragged floats over it.
+                    Color.clear
+                        .frame(height: 40)
+                        .sidebarDropRow(.tileSlot, in: context.drops)
+                }
             }
         }
+        .animation(.snappy(duration: 0.2), value: cells.map(\.id))
+    }
+
+    enum Cell: Identifiable {
+        case tile(CormorantCore.Tab)
+        /// Where the dragged tab goes, under its own ID: a tile moving in the grid becomes the slot.
+        case slot(SidebarDrag)
+
+        var id: UUID {
+            switch self {
+            case .tile(let tab): tab.id
+            case .slot(let drag): drag.id
+            }
+        }
+    }
+
+    /// The tiles as they'll be while a tab dragged over the list would land among them: the slot
+    /// where it goes, and the dragged tile out of its place.
+    static func cells(tiles: [CormorantCore.Tab], drops: SidebarDropState) -> [Cell] {
+        guard drops.isOver, let drag = drops.dragging, case .tiles(let before) = drops.plan?.drop else {
+            return tiles.map(Cell.tile)
+        }
+        var cells = tiles.filter { $0.id != drag.id }.map(Cell.tile)
+        let at = before.flatMap { before in cells.firstIndex { $0.id == before } } ?? cells.endIndex
+        cells.insert(.slot(drag), at: at)
+        return cells
     }
 }
 
@@ -104,20 +143,30 @@ private struct Tile: View {
     }
 }
 
-/// A tab, or a folder with its tabs under it when open.
+/// A tab, or a folder with its tabs under it when open, of the pinned list (`pinned`) or the other
+/// tabs; each can be dragged.
 struct SidebarItemRows: View {
     let item: SidebarItem
+    let pinned: Bool
     let context: SidebarContext
 
     var body: some View {
         switch item {
         case .tab(let tab):
             TabRow(tab: tab, context: context, indented: false)
+                .sidebarDropRow(pinned ? .pinned(tab.id, isFolder: false, isOpen: false)
+                    : .listed(tab.id, isFolder: false, isOpen: false), in: context.drops)
+                .sidebarDrag(.tab(tab.id))
         case .folder(let folder, let tabs):
             FolderRow(folder: folder, tabs: tabs, context: context)
+                .sidebarDropRow(pinned ? .pinned(folder.id, isFolder: true, isOpen: folder.isOpen)
+                    : .listed(folder.id, isFolder: true, isOpen: folder.isOpen), in: context.drops)
+                .sidebarDrag(.folder(folder.id))
             if folder.isOpen {
                 ForEach(tabs) { tab in
                     TabRow(tab: tab, context: context, indented: true)
+                        .sidebarDropRow(.inFolder(tab.id, folder: folder.id), in: context.drops)
+                        .sidebarDrag(.tab(tab.id))
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }

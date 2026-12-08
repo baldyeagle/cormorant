@@ -32,6 +32,7 @@ struct LiveFolderSection: View {
     var body: some View {
         VStack(spacing: 2) {
             LiveFolderHeader(folder: folder, store: context.store, isOpen: $isOpen)
+                .sidebarDrag(.liveFolder(folder.id))
             if isOpen {
                 LiveFolderContents(folder: folder, context: context)
                     .transition(.opacity.combined(with: .move(edge: .top)))

@@ -45,6 +45,14 @@ public final class BrowserStore {
     public private(set) var composesIncognito = false
     /// Incognito had tabs at the last state change, so its last one closing can be told apart.
     @ObservationIgnored private var incognitoWasOpen = false
+    /// The pinned lists live folders follow tabs or folders in, as of the last change
+    /// (`BrowserState.livePinnedOrders`): where to keep a live folder whose one goes.
+    @ObservationIgnored private var livePinnedOrders: [UUID: PinnedOrder] = [:]
+    /// Live folders moved off tabs or folders that went, last on top, to go back after each should an
+    /// undo bring it back.
+    @ObservationIgnored private var displacedLiveFolders: [UUID: [LiveFolderDisplacement]] = [:]
+    /// A toast's Undo is changing the state (`undoing(_:)`).
+    @ObservationIgnored private var isUndoing = false
     /// Manage Spaces is up, or asked for. Set by `showManageSpaces()` / `dismissManageSpaces()`
     /// (BrowserStore+Spaces.swift).
     public var showsManageSpaces = false
@@ -269,6 +277,7 @@ public final class BrowserStore {
         state = Self.uiTestingLaunchState(state, isFirstLaunch: isFirstUITestingLaunch)
         #endif
         isLoaded = true
+        livePinnedOrders = state.livePinnedOrders
         // Before anything below changes the state (archiving idle tabs): sync sees every change.
         startSyncIfOn()
         #if DEBUG
@@ -457,6 +466,13 @@ public final class BrowserStore {
             isSearchingTabs = false
         }
         stateDidChange()
+    }
+
+    /// Runs a toast's Undo, so a live folder it moved goes back (`BrowserState.liveFolderPlaces`).
+    func undoing(_ undo: () -> Void) {
+        isUndoing = true
+        defer { isUndoing = false }
+        undo()
     }
 
     /// Archives the tab (an Incognito one is deleted). Closing the last one leaves the Space empty (no
@@ -962,6 +978,13 @@ public final class BrowserStore {
     }
 
     private func stateDidChange() {
+        // A live folder whose tab or folder left the pinned list stays where it was among the rest.
+        // (Only changed when one moves: a mutating call on `state` tells every view reading it.)
+        let places = state.liveFolderPlaces(before: livePinnedOrders, displaced: displacedLiveFolders,
+                                            undoing: isUndoing)
+        displacedLiveFolders = places.displaced
+        if !places.moves.isEmpty { state.placeLiveFolders(places.moves) }
+        livePinnedOrders = state.livePinnedOrders
         followSyncOutOfSight()
         releaseSessionsOnOtherProfiles()
         syncActiveSession()

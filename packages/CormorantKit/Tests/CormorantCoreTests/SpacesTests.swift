@@ -15,7 +15,7 @@ import Testing
     @Test func normalizeRestoresInvariants() {
         let ghostProfile = UUID()
         let work = Space(name: "Work", profileID: ghostProfile)
-        let orphan = Tab(spaceID: UUID(), url: url("https://a.com"))
+        let orphan = Tab(spaceID: UUID(), url: url("https://a.com"), createdAt: t0, lastViewedAt: t0 + hour)
         var state = BrowserState(spaces: [work], profiles: [], tabs: [orphan],
                                  activeSpaceID: UUID(), activeTabID: UUID())
         #expect(state.spaces.map(\.id) == [Space.defaultID, work.id])
@@ -23,7 +23,7 @@ import Testing
         #expect(state.space(work.id)?.profileID == Profile.defaultID)
         #expect(state.tabs.first?.spaceID == Space.defaultID)
         #expect(state.activeSpaceID == Space.defaultID)
-        // The dangling active tab is cleared, then switching to Home picks its most recent tab.
+        // The dangling active tab is cleared, then switching to Home picks the tab you had open there.
         #expect(state.activeTabID == orphan.id)
 
         state.spaces[0].archivedAt = t0
@@ -70,13 +70,19 @@ import Testing
         var state = BrowserState()
         let work = state.addSpace(name: "Work")
         let home = state.openTab(url: url("https://home.com"), now: t0)
-        state.tabs.append(Tab(spaceID: work.id, url: url("https://old.com"), createdAt: t0))
-        let recent = Tab(spaceID: work.id, url: url("https://recent.com"), createdAt: t0 + hour)
-        state.tabs.append(recent)
-
-        state.switchToSpace(work.id)
+        let old = state.openTab(url: url("https://old.com"), inSpace: work.id, activate: false, now: t0)
+        let recent = state.openTab(url: url("https://recent.com"), inSpace: work.id, activate: false, now: t0 + hour)
+        // Nothing shown there yet: its most recently viewed tab.
+        state.switchToSpace(work.id, now: t0 + 2 * hour)
         #expect(state.activeSpaceID == work.id && state.activeTabID == recent.id)
         #expect(state.activeSpaceTabs.map(\.id).first == recent.id)
+        // From then on, the tab you left there.
+        state.activate(tabID: old.id, now: t0 + 3 * hour)
+        state.activate(tabID: recent.id, now: t0 + 4 * hour)
+        state.activate(tabID: old.id, now: t0 + 5 * hour)
+        state.switchToSpace(Space.defaultID, now: t0 + 6 * hour)
+        state.switchToSpace(work.id, now: t0 + 7 * hour)
+        #expect(state.activeTabID == old.id)
 
         let empty = state.addSpace(name: "Empty")
         state.switchToSpace(empty.id)
@@ -101,10 +107,9 @@ import Testing
     @Test func archivingKeepsTabsAndLeavesSwitching() {
         var state = BrowserState()
         let trip = state.addSpace(name: "Japan trip")
+        let home = state.openTab(url: url("https://home.com"), now: t0)
         state.switchToSpace(trip.id)
         let tab = state.openTab(url: url("https://jr.com"), now: t0)
-        let home = Tab(url: url("https://home.com"), createdAt: t0)
-        state.tabs.append(home)
 
         let archived = state.archiveSpace(trip.id, now: t0 + hour)
 
@@ -162,6 +167,7 @@ import Testing
         state.tabs.append(Tab(spaceID: work.id, url: url("https://pinned.com"), kind: .pinned, createdAt: t0))
         let home = Tab(url: url("https://home.com"), createdAt: t0)
         state.tabs.append(home)
+        state.noteShown(home.id)
 
         let deleted = state.deleteSpace(work.id, now: t0 + hour)
 
@@ -315,7 +321,7 @@ import Testing
         let json = """
         {"schemaVersion":2,"spaces":[{"id":"\(Space.defaultID)","name":"Home"},
           {"id":"\(tripID)","name":"Trip","archivedAt":0}],
-         "tabs":[{"id":"\(homeTab)","url":"https://a.com","spaceID":"\(Space.defaultID)"}],
+         "tabs":[{"id":"\(homeTab)","url":"https://a.com","spaceID":"\(Space.defaultID)","createdAt":0,"lastViewedAt":1}],
          "activeSpaceID":"\(tripID)"}
         """
         let state = try CoreJSON.decoder().decode(BrowserState.self, from: Data(json.utf8))
@@ -386,7 +392,7 @@ import Testing
             let json = """
             {"spaces":[{"id":"\(Space.defaultID)","name":"Home"},{"id":"\(workID)","name":"Work"},
               {"id":"\(tripID)","name":"Trip","archivedAt":0}],
-             "tabs":[{"id":"\(homeTab)","url":"https://a.com"},
+             "tabs":[{"id":"\(homeTab)","url":"https://a.com","createdAt":0,"lastViewedAt":1},
                {"id":"\(workTab)","url":"https://b.com","spaceID":"\(workID)"},
                {"id":"\(tripTab)","url":"https://c.com","spaceID":"\(tripID)"}],
              "activeSpaceID":"\(Space.defaultID)","activeTabID":"\(activeTab)"}
@@ -498,8 +504,8 @@ import Testing
     }
 
     @Test func repairingTheActiveSpaceKeepsAnActiveTabAlreadyInHome() {
-        let older = Tab(url: url("https://older.com"), createdAt: t0)
-        let newer = Tab(url: url("https://newer.com"), createdAt: t0 + hour)
+        let older = Tab(url: url("https://older.com"), createdAt: t0, lastViewedAt: t0 + 1)
+        let newer = Tab(url: url("https://newer.com"), createdAt: t0 + hour, lastViewedAt: t0 + hour + 1)
         let trip = Space(name: "Trip", archivedAt: t0)
         let kept = BrowserState(spaces: [.default, trip], tabs: [older, newer],
                                 activeSpaceID: trip.id, activeTabID: older.id)

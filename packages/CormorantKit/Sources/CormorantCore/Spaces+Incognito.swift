@@ -63,7 +63,7 @@ extension BrowserState {
     }
 
     /// The state as it's saved: without Incognito's tabs, and while Incognito is active, on the Space it
-    /// goes back to (`spaceOutsideIncognito`) and that Space's most recently viewed tab. Encoding a
+    /// goes back to (`spaceOutsideIncognito`) and the tab that Space shows (`tabToShow(onSwitchingTo:)`). Encoding a
     /// state always writes this.
     public var persisted: BrowserState {
         guard isIncognitoOpen || activeSpaceID == Space.incognitoID || spaceBeforeIncognito != nil else { return self }
@@ -71,17 +71,18 @@ extension BrowserState {
         saved.tabs.removeAll(where: \.isIncognito)
         if saved.activeSpaceID == Space.incognitoID {
             saved.activeSpaceID = spaceOutsideIncognito
-            saved.activeTabID = saved.tabs(inSpace: saved.activeSpaceID).first?.id
+            saved.activeTabID = saved.tabToShow(onSwitchingTo: saved.activeSpaceID)
         }
+        saved.recentTabs.removeAll { $0.spaceID == Space.incognitoID }
         saved.spaceBeforeIncognito = nil
         return saved
     }
 
     /// Incognito's last tab closed: if it was the active Space, back to the one before it, on the tab
-    /// most recently viewed there.
+    /// it shows (`tabToShow(onSwitchingTo:)`).
     mutating func leaveIncognitoIfEmpty() {
         guard !isIncognitoOpen, activeSpaceID == Space.incognitoID else { return }
         activeSpaceID = spaceOutsideIncognito
-        activeTabID = tabs(inSpace: activeSpaceID).first?.id
+        activeTabID = tabToShow(onSwitchingTo: activeSpaceID)
     }
 }

@@ -89,6 +89,37 @@ extension AppTests {
             withExtendedLifetime(server) {}
         }
 
+        /// Closing pin after pin goes back the way you came, a relaunch between included: never to a pin
+        /// just closed (its fresh tab kept the old one's last view, so it used to come straight back),
+        /// and once nothing you had open is left, to the empty tab with the pins still there.
+        @Test func closingPinsOneAfterAnotherGoesBackTheWayYouCame() async throws {
+            let server = try FixtureServer(html: Self.page)
+            let browser = try await TestBrowser()
+            defer { browser.close() }
+            try await browser.open(server.url.appending(path: "home"))
+            let home = try #require(browser.store.activeTab)
+            var pins: [UUID] = []
+            for name in ["one", "two", "three"] {
+                try await browser.open(server.url.appending(path: name), inNewTab: true)
+                let tab = try #require(browser.store.activeTab)
+                browser.store.pin(tab.id)
+                pins.append(tab.id)
+            }
+
+            browser.store.close(pins[2])
+            #expect(browser.store.activeTab?.id == pins[1])
+            try await browser.relaunch()
+            #expect(browser.store.activeTab?.id == pins[1])
+            browser.store.close(pins[1])
+            #expect(browser.store.activeTab?.id == pins[0], "went back to a pin just closed")
+            browser.store.close(pins[0])
+            #expect(browser.store.activeTab?.id == home.id)
+            browser.store.close(home.id)
+            #expect(browser.store.activeTab == nil)
+            #expect(browser.store.pinnedTabs.count == 3)
+            withExtendedLifetime(server) {}
+        }
+
         /// Back to Pinned Page on the tab on screen loads its page as a link would: Back returns.
         @Test func backToPinnedPageLoadsItInPlace() async throws {
             let server = try FixtureServer(html: Self.page)

@@ -303,12 +303,18 @@ extension BrowserState {
         let closed = ClosedFolder(folder: folder,
                                   tabs: tabs.indices.filter { tabs[$0].folderID == folderID }.map { ($0, tabs[$0]) },
                                   activeTabID: activeTabID)
+        let members = Set(closed.tabs.map(\.tab.id))
+        // Straight to a tab outside it: not each member in turn as the one before goes.
+        if let activeTabID, members.contains(activeTabID) {
+            self.activeTabID = tabToShow(inSpace: folder.spaceID, excludingAll: members)
+        }
         archiveTogether(closed.tabs.map(\.tab.id), folder: folder, now: now)
         return closed
     }
 
     /// Puts back what `closeFolder` closed, as it was: the folder, its tabs (pins still pins) in their
-    /// places, and the tab that was active if it was one of them. Their archive entries go. No-op if
+    /// places, and the tab that was active if it was one of them (with them first in `recentTabs`, as
+    /// they were). Their archive entries go. No-op if
     /// any of them is open again, or its Space is gone.
     public mutating func undoCloseFolder(_ closed: ClosedFolder) {
         let ids = Set(closed.tabs.map(\.tab.id))
@@ -319,6 +325,10 @@ extension BrowserState {
         for (index, tab) in closed.tabs { tabs.insert(tab, at: min(index, tabs.endIndex)) }
         if let active = closed.activeTabID, ids.contains(active), activeSpaceID == closed.folder.spaceID {
             activeTabID = active
+            // Its tabs in front again in the order they were shown, ahead of the one the close showed.
+            let members = recentTabs.filter { ids.contains($0.tabID) }
+            recentTabs.removeAll { ids.contains($0.tabID) }
+            recentTabs.insert(contentsOf: members, at: 0)
         }
     }
 

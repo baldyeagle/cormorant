@@ -57,7 +57,7 @@ extension BrowserState {
     /// after the shared ones, and so does a folder only they are in. A folder none of the tabs is in
     /// goes, as always (`pruneFolders`). A profile that's gone is erased here as if deleted here
     /// (`profilesToErase`). The active Space and tab stay if they still exist; when the active tab is
-    /// gone, the Space's most recently viewed one takes its place.
+    /// gone, the one the Space shows (`tabToShow`) takes its place.
     public mutating func setShared(_ shared: Shared) {
         let incoming = shared.tabs.filter(Self.isShared)
         let incomingIDs = Set(incoming.map(\.id))
@@ -74,6 +74,6 @@ extension BrowserState {
         everywhereSettings = shared.everywhereSettings
         archived = shared.archived
         normalize()
-        if hadActiveTab, activeTabID == nil { activeTabID = tabs(inSpace: activeSpaceID).first?.id }
+        if hadActiveTab, activeTabID == nil { activeTabID = tabToShow(inSpace: activeSpaceID) }
     }
 }

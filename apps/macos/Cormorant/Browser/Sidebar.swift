@@ -110,7 +110,7 @@ private struct SpacePage: View {
 
     var body: some View {
         let isActive = spaceID == store.state.activeSpaceID
-        let front = isActive ? store.activeTab : store.state.tabs(inSpace: spaceID).first
+        let front = isActive ? store.activeTab : store.state.tabToShow(onSwitchingTo: spaceID).flatMap(store.state.tab)
         let composing = isActive && store.isComposingNewTab
         let context = SidebarContext(store: store, editor: editor, drops: drops, shownTabID: composing ? nil : front?.id)
         let tiles = store.state.tilePins(inSpace: spaceID)

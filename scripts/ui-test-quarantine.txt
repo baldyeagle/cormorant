@@ -8,3 +8,4 @@
 # in runs started by hand, so a fix shows. CI fails once an entry is 14 days old; by then
 # fix the test, move what it checks to a lower-level test, or delete it. Every entry must name a test
 # that exists, and dates are YYYY-MM-DD.
+2026-12-10 CormorantUITests/PinnedTabsTests/testPinFromCaretSheetThenUnpinFromTheSwitcher  failed in 3 CI runs in 14 days (main, two branches): the switcher's pinned tile isn't found after pinning; passes locally

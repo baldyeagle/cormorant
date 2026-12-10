@@ -218,8 +218,8 @@ extension BrowserState {
     }
 
     /// A pinned tab back on its pinned page, as a fresh tab: a new ID, so nothing of its web view, its
-    /// back/forward list or its snapshot is kept, in the same place among the pins. Still the active
-    /// tab if it was. Returns the new tab, or nil for an unknown or unpinned tab.
+    /// back/forward list or its snapshot is kept, in the same place among the pins and in `recentTabs`.
+    /// Still the active tab if it was. Returns the new tab, or nil for an unknown or unpinned tab.
     @discardableResult
     public mutating func resetPin(_ tabID: UUID) -> Tab? {
         guard let index = tabs.firstIndex(where: { $0.id == tabID }), tabs[index].isPinned else { return nil }
@@ -229,6 +229,9 @@ extension BrowserState {
                         pinnedURL: old.pinnedURL ?? old.url, pinnedTitle: old.pinnedTitle, customTitle: old.customTitle,
                         pinPlace: old.pinPlace, folderID: old.folderID)
         tabs[index] = fresh
+        for entry in recentTabs.indices where recentTabs[entry].tabID == tabID {
+            recentTabs[entry] = ShownTab(tabID: fresh.id, spaceID: recentTabs[entry].spaceID)
+        }
         if activeTabID == tabID { activeTabID = fresh.id }
         // Live folders that followed it follow it still.
         for live in liveFolders.indices where liveFolders[live].pinnedAfter == tabID { liveFolders[live].pinnedAfter = fresh.id }
@@ -236,15 +239,17 @@ extension BrowserState {
     }
 
     /// Closes the tab. Any but a pinned one is archived (`archive(tabID:)`). A pinned tab stays pinned:
-    /// it goes back to its pinned page, unloaded (`resetPin`), and if it was the active tab the Space's
-    /// most recently viewed other tab is active instead (none when it has no other).
+    /// it goes back to its pinned page, unloaded (`resetPin`), and if it was the active tab the tab shown
+    /// before it is active instead (`tabAfterArchiving`; none when there's no other). Its fresh tab is out
+    /// of `recentTabs` until opened again, so closing the next one doesn't come back to it.
     public mutating func close(tabID: UUID, now: Date = .now) {
         guard let tab = tab(tabID), tab.isPinned else {
             archive(tabID: tabID, now: now)
             return
         }
         if activeTabID == tabID { activeTabID = tabAfterArchiving(tabID) }
-        resetPin(tabID)
+        guard let fresh = resetPin(tabID) else { return }
+        recentTabs.removeAll { $0.tabID == fresh.id }
     }
 
     /// For `normalize()`: an Incognito tab or one with no page is never pinned, and a pinned tab always

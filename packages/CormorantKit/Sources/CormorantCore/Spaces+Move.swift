@@ -47,8 +47,11 @@ extension BrowserState {
            let index = tabs.firstIndex(where: { $0.id == tabID }) {
             tabs[index].lastViewedAt = min(lastViewedAt, now)
         }
-        // Its old view time restored first, so the Space shows the tab that was active there.
-        if let returnSpace { switchToSpace(returnSpace, now: now) }
+        // Its old view time restored first, so the Space shows the tab that was active there. Back in front
+        // there at once if it was the one (not after the tab that was in front while it was away).
+        if let returnSpace {
+            if wasActive, returnSpace == spaceID { activate(tabID: tabID, now: now) } else { switchToSpace(returnSpace, now: now) }
+        }
         if wasActive, spaceID == activeSpaceID, activeTabID != tabID {
             if let activeTabID { markViewed(tabID: activeTabID, now: now) }
             activate(tabID: tabID, now: now)

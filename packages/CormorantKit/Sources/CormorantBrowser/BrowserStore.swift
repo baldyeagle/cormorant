@@ -319,9 +319,10 @@ public final class BrowserStore {
         // tab used on the Mac all day looks idle here until then, and archiving it would close it there.
         if sync?.isOn != true { state.runArchive() }
         openInboxAndPending()
-        // Not a pin: one closed as the Space's last tab stays closed, the search panel up with its tile.
-        if state.activeTabID == nil, let first = state.activeSpaceTabs.first(where: { !$0.isPinned }) {
-            state.activate(tabID: first.id)
+        // Only a tab you had open (`tabToShow`): not one opened in the background, nor a pin closed as
+        // the Space's last tab, which stays closed with the search panel up.
+        if state.activeTabID == nil, let next = state.tabToShow(inSpace: state.activeSpaceID) {
+            state.activate(tabID: next)
         }
         stateDidChange()
         // Deleted profiles whose data couldn't go last time (a web view still held it).
@@ -442,8 +443,8 @@ public final class BrowserStore {
     /// with only Home, where the bar and switcher look as they always have.
     public var shownSpace: Space? { hasSpacesToSwitch ? state.activeSpace : nil }
 
-    /// Shows the Space's most recently viewed tab, or the search panel when it has none. Web views of
-    /// the Space left stay as they are (`liveWebViewLimit` spans Spaces).
+    /// Shows the Space's tab you left there (`BrowserState.tabToShow(onSwitchingTo:)`), or the search
+    /// panel when it has none. Web views of the Space left stay as they are (`liveWebViewLimit` spans Spaces).
     public func switchToSpace(_ spaceID: UUID) {
         guard isLoaded, spaceID != state.activeSpaceID else { return }
         isComposingNewTab = false
@@ -501,9 +502,11 @@ public final class BrowserStore {
     /// The last snapshot of the tab `close(_:)` would land on, to show under the page while it's
     /// swiped away.
     public func backSwipeSnapshot(for tabID: UUID) -> PageSnapshot? {
+        let isIncognitosLast = state.tab(tabID)?.isIncognito == true
+            && !state.tabs.contains { $0.isIncognito && $0.id != tabID }
         let next = state.tabAfterArchiving(tabID)
             // Incognito's last tab: the tab Incognito goes back to.
-            ?? (state.tab(tabID)?.isIncognito == true ? state.tabs(inSpace: state.spaceOutsideIncognito).first?.id : nil)
+            ?? (isIncognitosLast ? state.tabToShow(onSwitchingTo: state.spaceOutsideIncognito) : nil)
         return next.flatMap { snapshots[$0] }
     }
 

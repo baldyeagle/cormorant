@@ -41,15 +41,35 @@ public struct BrowserState: Codable, Sendable, Equatable {
     /// The Space that was active when Incognito became the active one, which closing its last tab
     /// goes back to (`spaceOutsideIncognito`). Never saved.
     public internal(set) var spaceBeforeIncognito: UUID?
-    /// A tab in the active Space, or nil.
-    public internal(set) var activeTabID: UUID?
+    /// A tab in the active Space, or nil. Each tab put in front goes first in `recentTabs`.
+    public internal(set) var activeTabID: UUID? {
+        didSet {
+            guard let activeTabID, activeTabID != oldValue else { return }
+            noteShown(activeTabID)
+        }
+    }
+    /// The tabs put in front on this device, the latest first, each with the Space it was in then: what
+    /// closing the tab in front goes back through, and what a Space shows when switched to
+    /// (`tabToShow(inSpace:excluding:)`). Every Space's together; a Space looks first at tabs shown in
+    /// it, so one moved away and back (Move to Space's Undo) doesn't jump ahead of the tab you left
+    /// there. Not shared by sync: another device's viewing doesn't change where Close goes here.
+    /// Only tabs here are ever put in front on their own: one opened in the background or arriving from
+    /// another device waits until you open it, and a pin closed is a new tab (`resetPin`), not here
+    /// until it's opened again. Can name tabs that are gone (closed, archived): they're skipped, and one
+    /// that comes back with its ID (a folder's Undo) has its place again. Past `recentTabLimit` the
+    /// oldest of those go; an open tab's entry never does. Saved, without Incognito's (`persisted`),
+    /// which never move in or out; a file without it starts from the tabs it shows were viewed
+    /// (`seededRecentTabs`).
+    public internal(set) var recentTabs: [ShownTab]
+    static let recentTabLimit = 200
     /// Profiles `deleteProfile` removed whose website data store and history the app hasn't erased yet
     /// (a store can't be removed while a web view still uses it), oldest first. Saved with the state, so
     /// erasing is only ever decided by a state that loaded and shows the profile deleted. Never holds
     /// the default profile or one in `profiles`. See `profileErased(_:)`.
     public internal(set) var profilesToErase: [UUID]
 
-    /// Missing Home or default profile are added (see `normalize()`).
+    /// Missing Home or default profile are added (see `normalize()`). `recentTabs` starts from the tabs
+    /// given that were viewed (`seededRecentTabs`).
     public init(spaces: [Space] = [.default], profiles: [Profile] = [.default], tabs: [Tab] = [],
                 folders: [Folder] = [], liveFolders: [LiveFolder] = [], everywhereSettings: SettingValues = [:],
                 archived: [ArchivedTab] = [], activeSpaceID: UUID = Space.defaultID,
@@ -64,13 +84,16 @@ public struct BrowserState: Codable, Sendable, Equatable {
         self.archived = archived
         self.activeSpaceID = activeSpaceID
         self.activeTabID = activeTabID
+        self.recentTabs = []
         self.profilesToErase = profilesToErase
+        recentTabs = seededRecentTabs
         normalize()
+        if let activeTabID = self.activeTabID { noteShown(activeTabID) }
     }
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, spaces, profiles, tabs, folders, liveFolders, everywhereSettings, archived, activeSpaceID
-        case activeTabID, profilesToErase
+        case activeTabID, recentTabs, profilesToErase
     }
 
     /// Missing fields take defaults (files from before `schemaVersion` existed are version 1), then
@@ -92,10 +115,16 @@ public struct BrowserState: Codable, Sendable, Equatable {
         archived = try container.decodeIfPresent([ArchivedTab].self, forKey: .archived) ?? []
         activeSpaceID = try container.decodeIfPresent(UUID.self, forKey: .activeSpaceID) ?? Space.defaultID
         activeTabID = try container.decodeIfPresent(UUID.self, forKey: .activeTabID)
+        let recent = try? container.decodeIfPresent([ShownTab].self, forKey: .recentTabs)
+        recentTabs = recent ?? []
         profilesToErase = try container.decodeIfPresent([UUID].self, forKey: .profilesToErase) ?? []
         // Never written (`encode` saves `persisted`), and never read back.
         tabs.removeAll(where: \.isIncognito)
+        // A file from before the list, or one it couldn't be read from. Before `normalize()`, whose
+        // repairs pick tabs from it.
+        if recent == nil { recentTabs = seededRecentTabs }
         normalize()
+        if let activeTabID { noteShown(activeTabID) }
     }
 
     /// Always writes `currentSchemaVersion`: the encoded shape is this build's, whatever was read.
@@ -113,6 +142,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
         try container.encode(state.archived, forKey: .archived)
         try container.encode(state.activeSpaceID, forKey: .activeSpaceID)
         try container.encodeIfPresent(state.activeTabID, forKey: .activeTabID)
+        // Even empty: a file without it is seeded (`seededRecentTabs`).
+        try container.encode(state.recentTabs, forKey: .recentTabs)
         if !state.profilesToErase.isEmpty { try container.encode(state.profilesToErase, forKey: .profilesToErase) }
     }
 
@@ -135,6 +166,17 @@ struct Lenient<Value: Decodable>: Decodable {
     let value: Value?
 
     init(from decoder: any Decoder) throws { value = try? Value(from: decoder) }
+}
+
+/// A tab put in front, and the Space it was in then (`BrowserState.recentTabs`).
+public struct ShownTab: Codable, Hashable, Sendable {
+    public let tabID: UUID
+    public let spaceID: UUID
+
+    public init(tabID: UUID, spaceID: UUID) {
+        self.tabID = tabID
+        self.spaceID = spaceID
+    }
 }
 
 /// Thrown by `BrowserStateStore.load()` when a file exists but cannot be decoded. The store moves
@@ -332,14 +374,81 @@ extension BrowserState {
         }
     }
 
-    /// The tab archiving this one makes active if it's active: the most recently viewed other tab in
-    /// its Space. Nil for an unknown tab or when nothing else is open there.
+    /// The tab closing (or archiving, or moving away) this one makes active if it's active:
+    /// `tabToShow(inSpace:excluding:)` in its Space. Nil for an unknown tab or when there's none.
     public func tabAfterArchiving(_ tabID: UUID) -> UUID? {
-        guard let tab = tabs.first(where: { $0.id == tabID }) else { return nil }
-        return tabs
-            .filter { $0.spaceID == tab.spaceID && $0.id != tabID }
-            .max { $0.lastViewedAt < $1.lastViewedAt }?
-            .id
+        guard let tab = tab(tabID) else { return nil }
+        return tabToShow(inSpace: tab.spaceID, excluding: tabID)
+    }
+
+    /// The tab `spaceID` shows when the one in front there goes: the open one put in front last on this
+    /// device (`recentTabs`), so closing tab after tab goes back the way you came. Never one not put in
+    /// front here (opened in the background, from another device, a pin closed and not opened since):
+    /// nil when there's none, and the Space shows its empty tab. Switching to a Space is
+    /// `tabToShow(onSwitchingTo:)`.
+    public func tabToShow(inSpace spaceID: UUID, excluding excluded: UUID? = nil) -> UUID? {
+        tabToShow(inSpace: spaceID, excludingAll: excluded.map { [$0] } ?? [])
+    }
+
+    func tabToShow(inSpace spaceID: UUID, excludingAll excluded: Set<UUID>) -> UUID? {
+        let open = Set(tabs.lazy.filter { $0.spaceID == spaceID && !excluded.contains($0.id) }.map(\.id))
+        // One put in front here first, so a tab moved away and back doesn't jump ahead of the one you
+        // left here; then one put in front in another Space and moved here since.
+        return (recentTabs.first { $0.spaceID == spaceID && open.contains($0.tabID) }
+            ?? recentTabs.first { open.contains($0.tabID) })?.tabID
+    }
+
+    /// The tab `spaceID` shows when it's switched to: the one you left there (`tabToShow(inSpace:)`). In
+    /// a Space nothing was put in front in on this device (its tabs opened there in the background, or
+    /// the Space made on another device), its most recently viewed tab that isn't a pin, so it doesn't
+    /// open on the empty tab with its tabs sitting there. A Space left on its empty tab stays on it, and
+    /// a pin closed stays closed.
+    public func tabToShow(onSwitchingTo spaceID: UUID) -> UUID? {
+        if let shown = tabToShow(inSpace: spaceID) { return shown }
+        guard !recentTabs.contains(where: { $0.spaceID == spaceID }) else { return nil }
+        return tabs(inSpace: spaceID).first { !$0.isPinned }?.id
+    }
+
+    /// `recentTabs` for a state made without it (a file saved before it): every tab viewed since it
+    /// opened (`lastViewedAt` after `createdAt`; a tab opened in the background and never looked at
+    /// isn't), most recent first. A pin closed in such a file can't be told from an open one, and kept
+    /// its last view, so a pin is only listed where it's in front: the active tab, or the tab another
+    /// Space was left on. Elsewhere it waits until it's opened, as a closed pin does.
+    var seededRecentTabs: [ShownTab] {
+        var spacesSeen = Set<UUID>()
+        return tabs.filter { $0.lastViewedAt > $0.createdAt }
+            .sorted { $0.lastViewedAt > $1.lastViewedAt }
+            .filter { tab in
+                let leftThere = spacesSeen.insert(tab.spaceID).inserted && tab.spaceID != activeSpaceID
+                return !tab.isPinned || tab.id == activeTabID || leftThere
+            }
+            .prefix(Self.recentTabLimit)
+            .map { ShownTab(tabID: $0.id, spaceID: $0.spaceID) }
+    }
+
+    /// Puts the tab first in `recentTabs`, in the Space it's in now (the active one when it isn't
+    /// listed yet). Past `recentTabLimit`, the oldest entries for tabs that are gone go; open tabs' stay,
+    /// and so does each Space's latest (which marks a Space left on its empty tab as shown here).
+    mutating func noteShown(_ tabID: UUID) {
+        let shown = ShownTab(tabID: tabID, spaceID: tab(tabID)?.spaceID ?? activeSpaceID)
+        if recentTabs.first == shown { return }
+        recentTabs.removeAll { $0 == shown }
+        recentTabs.insert(shown, at: 0)
+        guard recentTabs.count > Self.recentTabLimit else { return }
+        // Only entries for tabs that are gone, oldest first: an open tab's never goes, so a quiet Space
+        // keeps the tab you left there, nor a Space's latest, so `tabToShow(onSwitchingTo:)` still
+        // knows a Space left on its empty tab was shown here.
+        let open = Set(tabs.map(\.id))
+        var latestOfSpace = Set<Int>(), spacesSeen = Set<UUID>()
+        for (index, entry) in recentTabs.enumerated() where spacesSeen.insert(entry.spaceID).inserted {
+            latestOfSpace.insert(index)
+        }
+        var excess = recentTabs.count - Self.recentTabLimit
+        for index in recentTabs.indices.reversed()
+        where excess > 0 && !open.contains(recentTabs[index].tabID) && !latestOfSpace.contains(index) {
+            recentTabs.remove(at: index)
+            excess -= 1
+        }
     }
 
     /// Moves the tab to the archive (or drops it if it has no URL) and picks a new active tab.

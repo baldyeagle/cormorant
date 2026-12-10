@@ -164,7 +164,7 @@ import Testing
         let homeTab = UUID(), privateTab = UUID()
         let json = """
         {"schemaVersion":4,"spaces":[{"id":"\(Space.defaultID)","name":"Home"},{"id":"\(Space.incognitoID)","name":"Incognito"}],
-         "tabs":[{"id":"\(homeTab)","spaceID":"\(Space.defaultID)","url":"https://a.com","title":"","kind":"today","createdAt":0,"lastViewedAt":0},
+         "tabs":[{"id":"\(homeTab)","spaceID":"\(Space.defaultID)","url":"https://a.com","title":"","kind":"today","createdAt":0,"lastViewedAt":1},
                  {"id":"\(privateTab)","spaceID":"\(Space.incognitoID)","url":"https://b.com","title":"","kind":"today","createdAt":0,"lastViewedAt":1}],
          "archived":[],"activeSpaceID":"\(Space.incognitoID)","activeTabID":"\(privateTab)"}
         """

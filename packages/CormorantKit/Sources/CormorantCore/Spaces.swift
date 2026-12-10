@@ -177,22 +177,22 @@ extension BrowserState {
         }
         let leavesSpace = space(activeSpaceID)?.isArchived != false
         if leavesSpace { activeSpaceID = activeSpaceID == Space.incognitoID ? spaceOutsideIncognito : Space.defaultID }
-        // A tab outside the active Space gives way to the Space's most recent one; so does none, when
+        // A tab outside the active Space gives way to the one the Space shows; so does none, when
         // the Space itself was replaced.
         let activeTabSpace = activeTabID.flatMap { id in tabs.first { $0.id == id }?.spaceID }
         if activeTabSpace != activeSpaceID, leavesSpace || activeTabID != nil {
-            activeTabID = tabs(inSpace: activeSpaceID).first?.id
+            activeTabID = tabToShow(onSwitchingTo: activeSpaceID)
         }
     }
 
-    /// Makes `spaceID` active, along with its most recently viewed tab (nil when it has none). Both the
-    /// tab being left and the one arrived at count as viewed at `now`, so returning to a Space finds the
-    /// tab you left there. No-op for an unknown or archived Space, or the active one.
+    /// Makes `spaceID` active, along with the tab it shows (`tabToShow(onSwitchingTo:)`: the one you left
+    /// there; nil when it has none). Both the tab being left and the one arrived at count as viewed at
+    /// `now`. No-op for an unknown or archived Space, or the active one.
     public mutating func switchToSpace(_ spaceID: UUID, now: Date = .now) {
         guard spaceID != activeSpaceID, let space = space(spaceID), !space.isArchived else { return }
         if let activeTabID { markViewed(tabID: activeTabID, now: now) }
         activeSpaceID = spaceID
-        activeTabID = tabs(inSpace: spaceID).first?.id
+        activeTabID = tabToShow(onSwitchingTo: spaceID)
         if let activeTabID { markViewed(tabID: activeTabID, now: now) }
     }
 
@@ -300,7 +300,7 @@ extension BrowserState {
 
     /// Moves a tab to another Space, keeping its kind and history, and counts the move as a view (so it
     /// doesn't arrive already due for the destination's archive policy). If it was the active tab, the
-    /// most recently viewed tab left in its old Space becomes active (or none); moved into an active
+    /// tab its old Space shows (`tabAfterArchiving`) becomes active (or none); moved into an active
     /// Space with no active tab, it becomes active. No-op for an unknown
     /// tab, an unknown or archived Space, or a tab already there.
     ///

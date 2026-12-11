@@ -86,12 +86,13 @@ struct SpacePickerView: View {
     }
 }
 
-/// The link being shared: its page title when the sharing app gave one, and its host.
+/// The link being shared: its page title when the sharing app gave one, and its host (a file's name).
 private struct LinkRow: View {
     let link: URL
     let title: String?
 
     private var host: String {
+        if link.isFileURL { return link.lastPathComponent }
         let host = link.host() ?? link.absoluteString
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }

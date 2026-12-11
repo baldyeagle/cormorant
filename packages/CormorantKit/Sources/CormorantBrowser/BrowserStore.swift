@@ -91,6 +91,8 @@ public final class BrowserStore {
 
     public let blocking: BlockingService
     public let downloads: DownloadCenter
+    /// Leave to read the files on this device opened in tabs; nil where files don't open (tests).
+    let localFiles: LocalFiles?
     public let settings: AppSettings
     public let favicons: FaviconStore
     /// Pages visited, for the search panel. Nil if the database couldn't be opened; browsing goes on
@@ -195,6 +197,7 @@ public final class BrowserStore {
         syncCloud: (any SyncCloud)? = nil,
         syncKeyStore: any SyncKeyStore = KeychainSyncKeyStore(),
         syncFileURL: URL? = nil,
+        localFiles: LocalFiles? = nil,
         platform: any BrowserPlatform
     ) {
         var usesFallbackStorage = false
@@ -219,6 +222,7 @@ public final class BrowserStore {
         }
         self.blocking = blocking
         self.downloads = downloads
+        self.localFiles = localFiles
         self.settings = settings
         self.favicons = favicons
         self.browsingHistory = browsingHistory
@@ -287,6 +291,10 @@ public final class BrowserStore {
         forgetFavicons()
         Task { await blocking.refresh() }
         didBecomeActive()
+        // Files no tab is on anymore (closed while the app ran) need no leave to read them. After the
+        // inbox above is opened: a file the share extension left there is on a tab now. Not while the
+        // saved tabs are unreadable: they may be on files yet.
+        if loadFailure == nil { localFiles?.keep(only: state.tabs.compactMap(\.url)) }
     }
 
     /// The user accepted losing the unreadable tabs; saving resumes with the current state.
@@ -351,8 +359,9 @@ public final class BrowserStore {
         finishSync()
     }
 
-    /// `cormorant://open` drains the inbox (optionally with an http(s) `?url=`, and the `&space=` ID the
-    /// share extension picked for it); plain web URLs open as tabs.
+    /// `cormorant://open` drains the inbox (optionally with an http(s) `?url=`, or the share extension's
+    /// copy of a file, and the `&space=` ID it picked for it); plain web URLs open as tabs, and so do
+    /// files (a web page opened from the Finder or the Files app) where `localFiles` keeps leave to read them.
     public func handle(openURL url: URL) {
         #if DEBUG
         if handleUITestingURL(url) { return }
@@ -365,12 +374,21 @@ public final class BrowserStore {
             if let target {
                 if Self.isWeb(target) {
                     pendingURLs.append((target, spaceID))
+                } else if let file = sharedCopy(target) {
+                    pendingURLs.append((file, spaceID))
                 } else {
                     Logger.app.notice("Dropped cormorant://open target with scheme \(target.scheme ?? "none", privacy: .public)")
                 }
             }
         case "http", "https":
             pendingURLs.append((url, nil))
+        case "file":
+            // Leave to read it is kept now, while the app still has it from being handed the file.
+            guard let file = localFiles?.remember(url) else {
+                Logger.app.notice("Dropped a file the app can't keep open")
+                return
+            }
+            pendingURLs.append((file, nil))
         default:
             return
         }
@@ -564,14 +582,15 @@ public final class BrowserStore {
         go(to: url, typed: true)
     }
 
-    /// Loads `url` in a new tab when composing one (or when there is no tab at all), otherwise in the
-    /// active tab. `typed`: the user chose this page itself, not a search for it. A new tab opens in
-    /// Incognito when the panel's Incognito button is on; with it off, a new tab composed in Incognito
-    /// opens in the Space Incognito goes back to.
+    /// Loads `url` in a new tab when composing one (or when there is no tab at all, or it's on a file,
+    /// which stays there: `TabSession.policy(for:)`), otherwise in the active tab. `typed`: the user
+    /// chose this page itself, not a search for it. A new tab opens in Incognito when the panel's
+    /// Incognito button is on; with it off, a new tab composed in Incognito opens in the Space
+    /// Incognito goes back to.
     private func go(to url: URL, typed: Bool) {
         isSearchingTabs = false
         // Counted where the load lands, after any redirect, and only if it does.
-        if isComposingNewTab || activeSession == nil {
+        if isComposingNewTab || activeSession == nil || activeTab?.url?.isFileURL == true {
             let incognito = composesIncognito
             isComposingNewTab = false
             composesIncognito = false
@@ -880,6 +899,13 @@ public final class BrowserStore {
         ["http", "https"].contains(url.scheme?.lowercased() ?? "")
     }
 
+    /// The share extension's copy of a file (`OpenedFiles`), kept to open; nil for any other file, which
+    /// a `cormorant://` link may not open.
+    private func sharedCopy(_ url: URL) -> URL? {
+        guard let localFiles, localFiles.isCopy(url) else { return nil }
+        return localFiles.remember(url)
+    }
+
     /// Marks the active tab as just viewed. Call before the active tab changes (so the tab being left
     /// isn't auto-archived as if it had been idle since it was opened) and when the app goes away.
     private func stampActiveTab() {
@@ -895,7 +921,11 @@ public final class BrowserStore {
             Logger.app.error("Shared inbox unreadable: \(error.localizedDescription, privacy: .public)")
             requests = []
         }
-        let links = (requests.map { ($0.url, $0.spaceID) } + pendingURLs).filter { Self.isWeb($0.0) }
+        // A file in `pendingURLs` came through `handle(openURL:)`, which let only one it can read again.
+        let links = requests.compactMap { request -> (URL, UUID?)? in
+            if Self.isWeb(request.url) { return (request.url, request.spaceID) }
+            return sharedCopy(request.url).map { ($0, request.spaceID) }
+        } + pendingURLs
         pendingURLs.removeAll()
         guard !links.isEmpty else { return }
         isComposingNewTab = false
@@ -1138,6 +1168,7 @@ public final class BrowserStore {
             ?? TabSession(tabID: tab.id, profileID: profileID, blocking: blocking, configuration: configuration,
                           platform: platform, chrome: chrome)
         builtTabIDs.insert(tab.id)
+        session.localFiles = localFiles
         let tabID = tab.id
         // History goes where the page was seen: the profile whose website data it loaded with.
         let visitProfile = session.profileID

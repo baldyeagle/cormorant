@@ -104,6 +104,124 @@ struct BrowserStoreTests {
         withExtendedLifetime(server) {}
     }
 
+    /// A web page opened from the Finder, with Cormorant the app for them.
+    @Test func aFileHandedToTheAppOpensInATabOnItsPage() async throws {
+        let (store, _, files) = try Self.makeStore(localFiles: true)
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        let page = try Self.writeFile("page.html", "<!doctype html><title>Saved page</title><p>Hello", in: files)
+
+        store.handle(openURL: page)
+        try await Self.until("the file loads") { store.activeSession?.webView.title == "Saved page" && store.activeSession?.isLoading == false }
+        #expect(store.activeTab?.url?.isFileURL == true)
+        #expect(store.state.shared.tabs.isEmpty)
+
+        // Reloading it asks for it again.
+        let session = try #require(store.activeSession)
+        _ = try await session.webView.evaluateJavaScript("document.title = 'Changed'")
+        session.reload()
+        try await Self.until("the file reloads") { session.webView.title == "Saved page" && !session.isLoading }
+        #expect(session.loadError == nil)
+    }
+
+    /// A file's page can't open or read another file beside it: the app was handed only the one.
+    @Test func aFilesPageCantGoToAnotherFile() async throws {
+        let server = try FixtureServer(html: "<!doctype html><title>Fixture page</title>")
+        let (store, _, files) = try Self.makeStore(localFiles: true)
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        let other = try Self.writeFile("other.html", "<!doctype html><title>Other</title>", in: files)
+        let page = try Self.writeFile("page.html", """
+            <!doctype html><title>Saved page</title><a id="other" href="\(other.absoluteString)">Other</a>
+            <a id="web" href="\(server.url.appending(path: "web").absoluteString)">Web</a>
+            """, in: files)
+
+        store.handle(openURL: page)
+        try await Self.until("the file loads") { store.activeSession?.webView.title == "Saved page" && store.activeSession?.isLoading == false }
+        let session = try #require(store.activeSession)
+        _ = try await session.webView.evaluateJavaScript("document.getElementById('other').click(); true")
+        // Decided after the other file's: once the web link's tab is there, so is that answer.
+        _ = try await session.webView.evaluateJavaScript("document.getElementById('web').click(); true")
+        try await Self.until("the web link opens") { store.tabs.count == 2 }
+        // Stays on its page: the tab lets it go only to its own file (WebKit, given only that one, also refuses).
+        #expect(session.webView.url?.lastPathComponent == "page.html")
+        #expect(session.webView.title == "Saved page")
+        withExtendedLifetime(server) {}
+    }
+
+    /// A file's tab stays on its file, never syncing: a link or an address typed there opens a tab of
+    /// its own. Gone back to from the web, the file would take the tab off every other device.
+    @Test func aFilesTabStaysOnItsFile() async throws {
+        let server = try FixtureServer(html: "<!doctype html><title>Fixture page</title>")
+        let (store, _, files) = try Self.makeStore(localFiles: true)
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        let page = try Self.writeFile("page.html", """
+            <!doctype html><title>Saved page</title><a id="web" href="\(server.url.appending(path: "linked").absoluteString)">Web</a>
+            """, in: files)
+
+        store.handle(openURL: page)
+        try await Self.until("the file loads") { store.activeSession?.webView.title == "Saved page" && store.activeSession?.isLoading == false }
+        let fileTab = try #require(store.activeTab)
+        let session = try #require(store.activeSession)
+        _ = try await session.webView.evaluateJavaScript("document.getElementById('web').click(); true")
+        try await Self.until("the link opens in a tab of its own") {
+            store.activeTab?.id != fileTab.id && store.activeSession?.webView.url?.path() == "/linked"
+        }
+
+        store.activate(fileTab.id)
+        store.submit(server.url.appending(path: "typed").absoluteString)
+        try await Self.until("the address opens in a tab of its own") {
+            store.activeTab?.id != fileTab.id && store.activeSession?.webView.url?.path() == "/typed"
+        }
+        #expect(store.tabs.count == 3)
+        #expect(store.tabs.first { $0.id == fileTab.id }?.url?.isFileURL == true)
+        #expect(session.webView.url?.lastPathComponent == "page.html")
+        #expect(store.state.shared.tabs.map(\.id).contains(fileTab.id) == false)
+        withExtendedLifetime(server) {}
+    }
+
+    /// A `cormorant://` link may open only a copy the share extension left; anyone can send one.
+    @Test func aLinkOpensOnlyTheAppsOwnCopyOfAFile() async throws {
+        let (store, _, files) = try Self.makeStore(localFiles: true)
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        let elsewhere = try Self.writeFile("page.html", "<!doctype html><title>Elsewhere</title>", in: files)
+        store.handle(openURL: Self.openLink(elsewhere))
+        #expect(store.tabs.isEmpty)
+
+        let copy = try Self.writeCopy("<!doctype html><title>Shared page</title>", in: files)
+        store.handle(openURL: Self.openLink(copy))
+        try await Self.until("the copy loads") { store.activeSession?.webView.title == "Shared page" && store.activeSession?.isLoading == false }
+        #expect(store.tabs.count == 1)
+    }
+
+    /// The share extension's copy of a file, waiting in the inbox while the app wasn't running, opens
+    /// at launch and isn't deleted as a copy no tab is on.
+    @Test func aPageSharedWhileTheAppWasClosedOpensAtLaunch() async throws {
+        let inbox = SharedInbox(fileURL: URL.temporaryDirectory.appending(path: "cormorant-inbox-\(UUID().uuidString).json"))
+        defer { try? FileManager.default.removeItem(at: inbox.fileURL) }
+        let (store, _, files) = try Self.makeStore(localFiles: true, inbox: inbox)
+        defer { Self.end(store, files: files) }
+        let copy = try Self.writeCopy("<!doctype html><title>Shared page</title>", in: files, madeAt: .now.addingTimeInterval(-3600))
+        let elsewhere = try Self.writeFile("page.html", "<!doctype html><title>Elsewhere</title>", in: files)
+        try inbox.append(OpenRequest(url: elsewhere))
+        try inbox.append(OpenRequest(url: copy))
+
+        await store.launch()
+        try await Self.until("the copy loads") { store.activeSession?.webView.title == "Shared page" && store.activeSession?.isLoading == false }
+        #expect(store.tabs.count == 1)
+        #expect(FileManager.default.fileExists(atPath: copy.path(percentEncoded: false)))
+    }
+
+    @Test func aFileIsIgnoredWhereFilesDontOpen() async throws {
+        let (store, _, files) = try Self.makeStore()
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        store.handle(openURL: try Self.writeFile("page.html", "<!doctype html><title>Saved page</title>", in: files))
+        #expect(store.tabs.isEmpty)
+    }
+
     @Test func aNewSpaceTakesTheArchiveTimeItWasMadeWithAndIsShown() async throws {
         let (store, _, files) = try Self.makeStore()
         defer { Self.end(store, files: files) }
@@ -244,7 +362,8 @@ struct BrowserStoreTests {
         let directory: URL
     }
 
-    private static func makeStore(handoffs: Set<DownloadHandoff> = [.walletPass, .calendar, .arModel]) throws
+    private static func makeStore(handoffs: Set<DownloadHandoff> = [.walletPass, .calendar, .arModel], localFiles: Bool = false,
+                                  inbox: SharedInbox? = nil) throws
         -> (BrowserStore, TestPlatform, Files) {
         let directory = URL.temporaryDirectory.appending(path: "cormorant-browser-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
         let suite = "dev.baldyeagle.cormorant.browser-tests.\(UUID().uuidString)"
@@ -260,9 +379,11 @@ struct BrowserStoreTests {
             browsingHistory: nil,
             searchSuggestions: nil,
             focusFilter: FocusFilterSettings(defaults: defaults, systemFilterSpace: nil),
-            inbox: nil,
+            inbox: inbox,
             spacesSummary: nil,
             downloads: DownloadCenter(directory: directory.appending(path: "Downloads", directoryHint: .isDirectory), handoffs: handoffs),
+            localFiles: localFiles ? LocalFiles(fileURL: directory.appending(path: "local-files.json"),
+                                                copies: directory.appending(path: "Opened Files", directoryHint: .isDirectory)) : nil,
             platform: platform
         )
         return (store, platform, Files(suite: suite, directory: directory))
@@ -272,6 +393,31 @@ struct BrowserStoreTests {
         store.terminateForTesting()
         UserDefaults.standard.removePersistentDomain(forName: files.suite)
         try? FileManager.default.removeItem(at: files.directory)
+    }
+
+    /// A file in the store's own directory, as if saved from a browser.
+    private static func writeFile(_ name: String, _ html: String, in files: Files) throws -> URL {
+        let folder = files.directory.appending(path: "Pages", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let url = folder.appending(path: name)
+        try Data(html.utf8).write(to: url)
+        return url
+    }
+
+    /// A page as the share extension leaves it: in a folder of its own among the store's copies.
+    private static func writeCopy(_ html: String, in files: Files, madeAt made: Date = .now) throws -> URL {
+        let folder = files.directory.appending(path: "Opened Files").appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.creationDate: made], ofItemAtPath: folder.path(percentEncoded: false))
+        let url = folder.appending(path: "page.html")
+        try Data(html.utf8).write(to: url)
+        return url
+    }
+
+    private static func openLink(_ url: URL) -> URL {
+        var components = URLComponents(string: "cormorant://open")!
+        components.queryItems = [URLQueryItem(name: "url", value: url.absoluteString)]
+        return components.url!
     }
 
     /// Types `url` into a new tab and waits for its page to load.

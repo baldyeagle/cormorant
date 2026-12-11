@@ -4,14 +4,14 @@ import Foundation
 //
 // The part of the state every device holds the same: Spaces, profiles (their names, not their website
 // data), open tabs, their folders, live folders, settings set for everywhere and the tab archive. Which Space and tab are in front stays each device's own, and
-// so do Incognito's tabs and blank tabs (a new tab nothing was loaded in yet).
+// so do Incognito's tabs, blank tabs (a new tab nothing was loaded in yet) and tabs on a file on this device.
 
 extension BrowserState {
     public struct Shared: Equatable, Sendable {
         /// In display order.
         public var spaces: [Space]
         public var profiles: [Profile]
-        /// In `BrowserState.tabs` order. No Incognito tab and no blank one.
+        /// In `BrowserState.tabs` order. No Incognito tab, no blank one and none on a file (`isShared`).
         public var tabs: [Tab]
         /// The folders `tabs` are in, oldest first (`Shared.sorted`): a folder has no place of its own,
         /// so no order to keep. Not one that only blank tabs are in: no other device would have a tab in it.
@@ -43,8 +43,12 @@ extension BrowserState {
         }
     }
 
-    /// Whether sync shares the tab: not Incognito's, and not blank.
-    public static func isShared(_ tab: Tab) -> Bool { !tab.isIncognito && tab.url != nil }
+    /// Whether sync shares the tab: not Incognito's, not blank, and not on a file on this device (a
+    /// web page opened from the Finder), which no other device could open.
+    public static func isShared(_ tab: Tab) -> Bool {
+        guard !tab.isIncognito, let url = tab.url else { return false }
+        return !url.isFileURL
+    }
 
     public var shared: Shared {
         let shared = tabs.filter(Self.isShared)

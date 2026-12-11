@@ -153,9 +153,11 @@ public struct ArchivedTab: Identifiable, Hashable, Codable, Sendable {
         self.folder = folder
     }
 
-    /// Archive entry for `tab`, or nil for a blank (URL-less) tab, which is dropped instead of archived.
+    /// Archive entry for `tab`, or nil for a blank (URL-less) tab or one on a file on this device (a
+    /// web page opened from the Finder), which are dropped instead of archived: the archive syncs, and
+    /// no other device could open the file.
     public init?(archiving tab: Tab, at date: Date = .now) {
-        guard let url = tab.url else { return nil }
+        guard let url = tab.url, !url.isFileURL else { return nil }
         self.init(id: tab.id, spaceID: tab.spaceID, url: url, title: tab.title,
                   archivedAt: date, originalCreatedAt: tab.createdAt)
     }

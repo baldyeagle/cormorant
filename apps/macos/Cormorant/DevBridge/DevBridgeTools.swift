@@ -494,7 +494,8 @@ final class DevBridgeTools {
                 let window = try appWindow()
                 let point = try point(arguments, in: window)
                 let local = CGPoint(x: point.x - drops.listFrame.minX, y: point.y - drops.listFrame.minY)
-                let delegate = SidebarDropDelegate(store: store, spaceID: spaceID, drops: drops, liveFolders: bridge.app.liveFolders)
+                let delegate = SidebarDropDelegate(store: store, spaceID: spaceID, drops: drops, liveFolders: bridge.app.liveFolders,
+                                                   indent: SidebarDensity.chosen.row.indent)
                 let result = await delegate.probe(id, at: local, perform: arguments.bool("perform") ?? true,
                                                   hold: arguments.bool("hold") ?? false)
                 func describe(_ items: [SidebarItem]) -> [String] {

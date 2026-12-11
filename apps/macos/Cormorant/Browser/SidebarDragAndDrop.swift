@@ -180,6 +180,8 @@ struct SidebarDropDelegate: DropDelegate {
     let spaceID: UUID
     let drops: SidebarDropState
     let liveFolders: LiveFolders
+    /// How far a folder's rows are set in, at the sidebar's density.
+    let indent: CGFloat
 
     func validateDrop(info: DropInfo) -> Bool {
         return info.hasItemsConforming(to: [.cormorantSidebarItem])
@@ -309,7 +311,7 @@ struct SidebarDropDelegate: DropDelegate {
     }
 
     private func plan(for drag: SidebarDrag, at location: CGPoint) -> SidebarDropPlan? {
-        guard let plan = SidebarDropLayout.plan(at: location, rows: rows(), dragging: drag, indent: SidebarRow.indent),
+        guard let plan = SidebarDropLayout.plan(at: location, rows: rows(), dragging: drag, indent: indent),
               store.state.canDrop(drag, at: plan.drop) else { return nil }
         return plan
     }
@@ -383,11 +385,12 @@ struct SidebarDragGhost: View {
     let drops: SidebarDropState
     let store: BrowserStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sidebarRow) private var sidebarRow
 
     var body: some View {
         if let pointer = drops.pointer, let drag = drops.dragging {
             let isTile = if case .tiles = drops.plan?.drop, case .tab = drag { true } else { false }
-            let size = isTile ? drops.tileSize : CGSize(width: 220, height: SidebarRow.height)
+            let size = isTile ? drops.tileSize : CGSize(width: 220, height: sidebarRow.height)
             ZStack {
                 if isTile, case .tab(let tabID) = drag, let tab = store.state.tab(tabID) {
                     Favicon(url: tab.pinnedURL ?? tab.url, store: store, size: 20)
@@ -418,27 +421,27 @@ struct SidebarDragGhost: View {
     @ViewBuilder
     private func row(for drag: SidebarDrag) -> some View {
         let state = store.state
-        HStack(spacing: 9) {
+        HStack(spacing: sidebarRow.spacing) {
             switch drag {
             case .tab(let id):
                 if let tab = state.tab(id) {
-                    Favicon(url: tab.url, store: store)
+                    Favicon(url: tab.url, store: store, size: sidebarRow.favicon)
                     Text(tab.isPinned ? tab.pinName : tab.displayTitle)
                 }
             case .folder(let id):
                 if let folder = state.folder(id) {
                     FolderGlyph(icon: folder.icon, isOpen: false)
-                    Text(folder.name)
+                    Text(folder.name).fontWeight(sidebarRow.folderWeight)
                 }
             case .liveFolder(let id):
                 if let folder = state.liveFolder(id) {
                     LiveFolderGlyph(icon: folder.icon, isOpen: false)
-                    Text(folder.name)
+                    Text(folder.name).fontWeight(sidebarRow.folderWeight)
                 }
             }
         }
         .lineLimit(1)
-        .font(.system(size: 13))
+        .font(.system(size: sidebarRow.fontSize))
     }
 }
 

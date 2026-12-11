@@ -2,11 +2,13 @@ import CormorantBrowser
 import CormorantCore
 import SwiftUI
 
-/// Archive Idle Tabs: one switch that turns auto-archive off (or back on) everywhere, then the time,
-/// as the iPhone's Settings has it. With one Space the time is one picker; with several, each Space's
-/// (the same `Space.archivePolicy` Edit Space sets). Spaces never archive on their own; only tabs do.
+/// The sidebar's density (this Mac's alone), then Archive Idle Tabs: one switch that turns
+/// auto-archive off (or back on) everywhere, then the time, as the iPhone's Settings has it. With one
+/// Space the time is one picker; with several, each Space's (the same `Space.archivePolicy` Edit
+/// Space sets). Spaces never archive on their own; only tabs do.
 struct TabsSettings: View {
     let store: BrowserStore
+    @AppStorage(SidebarDensity.key) private var density = SidebarDensity.standard
 
     private var state: BrowserState { store.state }
 
@@ -14,6 +16,16 @@ struct TabsSettings: View {
         // While off, the times turning it on would bring back, dimmed.
         let shown = Self.timesWhenOn(state).switchableSpaces
         Form {
+            Section {
+                Picker("Sidebar Density", selection: $density) {
+                    ForEach(SidebarDensity.allCases) { Text($0.title).tag($0) }
+                }
+            } footer: {
+                Text("Compact fits more tabs, with smaller text and icons.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Section {
                 Toggle("Archive Idle Tabs", isOn: Binding(get: { state.archivesIdleTabs }, set: { store.setArchivesIdleTabs($0) }))
                 if shown.count == 1, let home = shown.first {

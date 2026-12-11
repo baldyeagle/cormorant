@@ -16,6 +16,7 @@ struct Sidebar: View {
     /// How far a two-finger swipe has carried the Space's address and tabs, the next Space's
     /// following them in (left, negative: the next Space).
     let swipe: CGFloat
+    @AppStorage(SidebarDensity.key) private var density = SidebarDensity.standard
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -31,6 +32,7 @@ struct Sidebar: View {
                 .padding(.horizontal, 10)
         }
         .padding(.bottom, 10)
+        .environment(\.sidebarRow, density.row)
     }
 
     private var controls: some View {
@@ -107,6 +109,7 @@ private struct SpacePage: View {
     @State private var editor = SidebarEditor()
     @State private var drops = SidebarDropState()
     @Environment(LiveFolders.self) private var liveFolders
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
         let isActive = spaceID == store.state.activeSpaceID
@@ -176,7 +179,7 @@ private struct SpacePage: View {
                     .allowsHitTesting(false)
             }
             .onDrop(of: [.cormorantSidebarItem], delegate: SidebarDropDelegate(store: store, spaceID: spaceID, drops: drops,
-                                                                                 liveFolders: liveFolders))
+                                                                                 liveFolders: liveFolders, indent: row.indent))
         }
         .padding(.horizontal, 10)
         .environment(\.spaceTint, (store.state.space(spaceID)?.color ?? .teal).color)
@@ -286,11 +289,12 @@ private struct NewTabRow: View {
     let store: BrowserStore
     let isComposing: Bool
     @State private var hovering = false
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: row.spacing) {
             Image(systemName: "plus")
-                .frame(width: 16)
+                .frame(width: row.favicon)
             Text("New Tab")
             Spacer()
             Text("⌘T")
@@ -313,13 +317,14 @@ struct TabRow: View {
     let indented: Bool
     @State private var hovering = false
     @Environment(LiveFolders.self) private var liveFolders
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
         let store = context.store
         let isActive = tab.id == context.shownTabID
-        HStack(spacing: 9) {
-            Favicon(url: tab.url, store: store)
-                .checksBadge(url: tab.url, side: 16)
+        HStack(spacing: row.spacing) {
+            Favicon(url: tab.url, store: store, size: row.favicon)
+                .checksBadge(url: tab.url, side: row.favicon)
             if context.editor.renaming == tab.id {
                 NameField(name: title) { store.rename(tab.id, to: $0) } done: { context.editor.renaming = nil }
             } else {
@@ -340,7 +345,7 @@ struct TabRow: View {
             }
         }
         .rowStyle(isActive: isActive, hovering: hovering)
-        .padding(.leading, indented ? SidebarRow.indent : 0)
+        .padding(.leading, indented ? row.indent : 0)
         .onHover { hovering = $0 }
         .onTapGesture {
             guard context.editor.renaming != tab.id else { return }
@@ -459,19 +464,71 @@ struct IconButton: View {
     }
 }
 
-/// The sidebar's measures, shared by every kind of row so tabs, folders, tabs in folders and a live
-/// folder's pull requests line up.
-enum SidebarRow {
+/// How roomy the sidebar's rows are, chosen in Settings › Tabs and kept on this Mac: Default's
+/// larger text and icons and bold folders are Arc's; Compact is the sidebar as it was first drawn.
+enum SidebarDensity: String, CaseIterable, Identifiable {
+    case standard = "default"
+    case compact
+
+    /// Where the choice is kept (`@AppStorage`).
+    static let key = "sidebarDensity"
+
+    var id: Self { self }
+
+    /// The density chosen, read outside a view (which reads it through `@AppStorage`).
+    static var chosen: SidebarDensity {
+        UserDefaults.standard.string(forKey: key).flatMap(SidebarDensity.init(rawValue:)) ?? .standard
+    }
+
+    var title: String {
+        switch self {
+        case .standard: "Default"
+        case .compact: "Compact"
+        }
+    }
+
+    var row: SidebarRow {
+        switch self {
+        case .standard:
+            SidebarRow(height: 38, indent: 24, spacing: 10, fontSize: 14, subtitleSize: 11.5, folderWeight: .semibold,
+                       favicon: 18, folderWidth: 20)
+        case .compact:
+            SidebarRow(height: 36, indent: 22, spacing: 9, fontSize: 13, subtitleSize: 11, folderWeight: .regular,
+                       favicon: 16, folderWidth: 18)
+        }
+    }
+}
+
+/// The sidebar's measures at its density, shared by every kind of row so tabs, folders, tabs in
+/// folders and a live folder's pull requests line up.
+struct SidebarRow: Equatable {
+    /// Inside a row's ends, before its icon and after its name or marks; the same at every density.
+    static let padding: CGFloat = 8
     /// Every row's height: a tab, a folder, New Tab, and a live folder's two-line pull request.
-    static let height: CGFloat = 36
+    let height: CGFloat
     /// How far a folder's rows are set in under it.
-    static let indent: CGFloat = 22
+    let indent: CGFloat
+    /// Between a row's icon and its name.
+    let spacing: CGFloat
+    /// A row's name; a pull request's second line is `subtitleSize`.
+    let fontSize: CGFloat
+    let subtitleSize: CGFloat
+    /// A folder's and a live folder's name.
+    let folderWeight: Font.Weight
+    /// A tab's icon, and New Tab's + in a column as wide.
+    let favicon: CGFloat
+    /// A folder's glyph, and a pull request's or sign-in row's icon in a column as wide.
+    let folderWidth: CGFloat
+}
+
+extension EnvironmentValues {
+    /// The sidebar's measures, set by `Sidebar` from the density chosen.
+    @Entry var sidebarRow: SidebarRow = SidebarDensity.standard.row
 }
 
 extension View {
-    /// `height` nil: as tall as its content.
-    func rowStyle(isActive: Bool, hovering: Bool, height: CGFloat? = SidebarRow.height) -> some View {
-        modifier(RowStyle(isActive: isActive, hovering: hovering, height: height))
+    func rowStyle(isActive: Bool, hovering: Bool) -> some View {
+        modifier(RowStyle(isActive: isActive, hovering: hovering))
     }
 }
 
@@ -479,14 +536,14 @@ extension View {
 private struct RowStyle: ViewModifier {
     let isActive: Bool
     let hovering: Bool
-    let height: CGFloat?
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sidebarRow) private var row
 
     func body(content: Content) -> some View {
         content
-            .font(.system(size: 13))
-            .padding(.horizontal, 8)
-            .frame(height: height)
+            .font(.system(size: row.fontSize))
+            .padding(.horizontal, SidebarRow.padding)
+            .frame(height: row.height)
             .background(background, in: .rect(cornerRadius: 8))
             .shadow(color: isActive && colorScheme == .light ? .black.opacity(0.08) : .clear, radius: 1, y: 1)
             .contentShape(.rect)

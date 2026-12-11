@@ -102,3 +102,13 @@ public struct SharedInbox: Sendable {
         return try result.get()
     }
 }
+
+/// Where the share extension leaves a copy of a file shared to Cormorant (a web page saved as an HTML
+/// file), each in a folder of its own, for the app to open from the inbox. The app keeps its other
+/// copies of opened files here too, and deletes each once no tab is on it (`LocalFiles`).
+public enum OpenedFiles {
+    public static func directory(appGroup: String = AppGroup.identifier, fileManager: FileManager = .default) -> URL? {
+        fileManager.containerURL(forSecurityApplicationGroupIdentifier: appGroup)?
+            .appending(path: "Opened Files", directoryHint: .isDirectory)
+    }
+}

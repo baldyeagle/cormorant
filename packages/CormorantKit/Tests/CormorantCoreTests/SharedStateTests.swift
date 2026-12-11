@@ -14,6 +14,18 @@ import Testing
         #expect(!state.shared.spaces.contains { $0.isIncognito })
     }
 
+    /// A web page opened from the Finder: no other device could open the file.
+    @Test func aTabOnAFileIsNeitherSharedNorArchived() {
+        var state = BrowserState()
+        let web = state.openTab(url: url("a"))
+        let file = state.openTab(url: URL(filePath: "/Users/someone/Desktop/page.html"))
+        #expect(state.shared.tabs.map(\.id) == [web.id])
+
+        state.archive(tabID: file.id)
+        #expect(state.tab(file.id) == nil)
+        #expect(state.archived.isEmpty)
+    }
+
     @Test func settingSharedKeepsWhatIsThisDevicesOwn() {
         var state = BrowserState()
         let old = state.openTab(url: url("old"))

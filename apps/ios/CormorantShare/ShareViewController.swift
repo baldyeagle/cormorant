@@ -3,9 +3,10 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Receives a shared URL, drops it in the app-group inbox, and hands off to the main app. With more
-/// than one Space it first asks which one the link opens in (`SpacePickerView`); with one it asks
-/// nothing.
+/// Receives a shared URL, or a web page saved as an HTML file, drops it in the app-group inbox, and
+/// hands off to the main app. A file goes as a copy in `OpenedFiles`: the extension's leave to read the
+/// original ends with it. With more than one Space it first asks which one the link opens in
+/// (`SpacePickerView`); with one it asks nothing.
 final class ShareViewController: UIViewController {
     private var didStart = false
 
@@ -18,7 +19,7 @@ final class ShareViewController: UIViewController {
 
     private func handOff() async {
         guard let url = await sharedURL() else {
-            await showBriefly(title: "No link found", message: "Cormorant opens web links.")
+            await showBriefly(title: "No link found", message: "Cormorant opens web links and web pages.")
             extensionContext?.completeRequest(returningItems: nil)
             return
         }
@@ -27,6 +28,8 @@ final class ShareViewController: UIViewController {
             switch await chooseSpace(for: url, in: summary) {
             case .open(let picked): spaceID = picked
             case .cancel:
+                // The copy of a shared file goes too; the app would delete it in time anyway.
+                if url.isFileURL { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
                 extensionContext?.cancelRequest(withError: CocoaError(.userCancelled))
                 return
             }
@@ -75,7 +78,8 @@ final class ShareViewController: UIViewController {
         let item = extensionContext?.inputItems.lazy.compactMap { $0 as? NSExtensionItem }.first
         let title = (item?.attributedTitle ?? item?.attributedContentText)?.string
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let title, !title.isEmpty, title != url.absoluteString, URL(string: title)?.host() == nil else { return nil }
+        guard let title, !title.isEmpty, title != url.absoluteString, title != url.lastPathComponent,
+              URL(string: title)?.host() == nil else { return nil }
         return title
     }
 
@@ -95,12 +99,16 @@ final class ShareViewController: UIViewController {
         return components.url!
     }
 
-    /// First http(s) URL among the attachments, falling back to a URL inside shared text.
+    /// First http(s) URL among the attachments, then a copy of the first HTML file, falling back to a
+    /// URL inside shared text.
     private func sharedURL() async -> URL? {
         let items = extensionContext?.inputItems.compactMap { $0 as? NSExtensionItem } ?? []
         let providers = items.flatMap { $0.attachments ?? [] }
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.url.identifier) {
             if let url = await provider.loadSharedURL(), url.isWeb { return url }
+        }
+        for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.html.identifier) {
+            if let copy = await provider.copySharedPage() { return copy }
         }
         for provider in providers where provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
             if let text = await provider.loadSharedText(), let url = Self.firstURL(in: text) { return url }
@@ -150,6 +158,29 @@ private extension NSItemProvider {
                 default: nil
                 }
                 continuation.resume(returning: url)
+            }
+        }
+    }
+
+    /// Copies the shared HTML file into a folder of its own in `OpenedFiles`, under its own name.
+    nonisolated func copySharedPage() async -> URL? {
+        guard let folder = OpenedFiles.directory()?.appending(path: UUID().uuidString, directoryHint: .isDirectory) else { return nil }
+        return await withCheckedContinuation { continuation in
+            _ = loadFileRepresentation(forTypeIdentifier: UTType.html.identifier) { file, _ in
+                // `file` is a copy that's deleted once this returns.
+                guard let file else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let name = file.pathExtension.isEmpty ? file.lastPathComponent + ".html" : file.lastPathComponent
+                let copy = folder.appending(path: name)
+                do {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try FileManager.default.copyItem(at: file, to: copy)
+                    continuation.resume(returning: copy)
+                } catch {
+                    continuation.resume(returning: nil)
+                }
             }
         }
     }

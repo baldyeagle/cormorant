@@ -4,12 +4,13 @@ import SwiftUI
 
 /// The Settings window's pages, in its sidebar's order.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case search, tabs, sync, liveFolders
+    case general, search, tabs, sync, liveFolders
 
     var id: Self { self }
 
     var title: String {
         switch self {
+        case .general: "General"
         case .search: "Search"
         case .tabs: "Tabs"
         case .sync: "Sync"
@@ -19,6 +20,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
+        case .general: "gearshape.fill"
         case .search: "magnifyingglass"
         case .tabs: "square.on.square"
         case .sync: "icloud.fill"
@@ -28,6 +30,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 
     var color: Color {
         switch self {
+        case .general: Color(red: 0.557, green: 0.557, blue: 0.576)
         case .search: Color(red: 0, green: 0.533, blue: 1)
         case .tabs: Color(red: 0.949, green: 0.443, blue: 0.11)
         case .sync: Color(red: 0.369, green: 0.361, blue: 0.902)
@@ -39,7 +42,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
 /// Which page the Settings window shows: a menu elsewhere (a live folder's) can open it on its page.
 @Observable
 final class SettingsNavigation {
-    var page: SettingsPage = .search
+    var page: SettingsPage = .general
 }
 
 /// The Settings window (⌘,): its pages down the side, as System Settings has them.
@@ -68,6 +71,7 @@ struct SettingsWindow: View {
         } detail: {
             Group {
                 switch navigation.page {
+                case .general: GeneralSettings()
                 case .search: SearchSettings(settings: store.settings)
                 case .tabs: TabsSettings(store: store)
                 case .sync: SyncSettings(store: store)

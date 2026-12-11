@@ -119,6 +119,11 @@ public final class TabSession {
     @ObservationIgnored private var needsReload = false
     @ObservationIgnored private var crashReloads: [Date] = []
     @ObservationIgnored private var lastRequestedURL: URL?
+    /// Where the app keeps leave to read files opened in tabs.
+    @ObservationIgnored var localFiles: LocalFiles?
+    /// Leave to read the file this tab last loaded (`load(_:)`), held while it may be on screen:
+    /// reloading it, or going back to it, asks WebKit for it again.
+    @ObservationIgnored private var fileAccess: LocalFiles.Access?
     @ObservationIgnored private var hasCommittedPage = false
     /// The pages this tab loaded that were files, by address (without its fragment) rather than "the
     /// current page": going back to one from WebKit's page cache asks for no policy, so nothing would
@@ -305,6 +310,8 @@ public final class TabSession {
     /// Installs blocking rules, then performs the tab's first load: restoring saved back/forward
     /// history if there is any, else loading `url`.
     func start(loading url: URL?, restoring interactionState: Any? = nil) {
+        // A file's page opens anew: restored history would ask for it without leave to read it.
+        let interactionState = url?.isFileURL == true ? nil : interactionState
         let host = url?.host()?.lowercased()
         pendingHistory = interactionState
         // A reload after a content-process crash (which clears `webView.url`) needs it, history or not.
@@ -338,8 +345,22 @@ public final class TabSession {
 
     public func load(_ url: URL) {
         lastRequestedURL = url
-        awaitFirstPaint()
-        let navigation = webView.load(URLRequest(url: url))
+        let navigation: WKNavigation?
+        if url.isFileURL {
+            // Only a file the app was handed (`LocalFiles`), and only it: the folder it's in may not be
+            // readable (the sandbox gives the file alone), and a page mustn't read what's beside it.
+            guard let access = localFiles?.open(url) else {
+                stopAwaitingFirstPaint()
+                loadError = LoadError(message: "Cormorant can't open this file anymore. Open it again from the Finder.", url: url)
+                return
+            }
+            fileAccess = access
+            awaitFirstPaint()
+            navigation = webView.loadFileURL(access.url, allowingReadAccessTo: access.url)
+        } else {
+            awaitFirstPaint()
+            navigation = webView.load(URLRequest(url: url))
+        }
         typedNavigation = nextLoadIsTyped ? navigation : nil
         nextLoadIsTyped = false
     }
@@ -485,6 +506,10 @@ public final class TabSession {
         }
         guard let url = action.request.url else { return .allow }
         let scheme = url.scheme?.lowercased() ?? ""
+        // The file this tab opened, again: a reload, Back to it, a link to a part of it.
+        if scheme == "file", let fileAccess, LocalFiles.key(for: url) == LocalFiles.key(for: fileAccess.url) {
+            return .allow
+        }
         if Self.refusedSchemes.contains(scheme) {
             Logger.app.notice("Cancelled in-page navigation to \(scheme, privacy: .public): URL")
             return .cancel
@@ -498,6 +523,12 @@ public final class TabSession {
         // In any frame, a `target=_blank` link's (no target frame) too: cancelled here, it opens no window.
         if action.navigationType == .linkActivated, let request = chrome.newTab(for: action),
            onOpenInNewTab?(url, request.inBackground, nil) == true {
+            return .cancel
+        }
+        // A file's tab stays on its file: a page it goes to opens in a tab of its own. On the web the
+        // tab would sync, and Back to the file would then take it off every other device.
+        if fileAccess != nil, action.targetFrame?.isMainFrame == true {
+            if scheme == "http" || scheme == "https" { _ = onOpenInNewTab?(url, false, nil) }
             return .cancel
         }
         guard action.targetFrame?.isMainFrame == true else { return .allow }

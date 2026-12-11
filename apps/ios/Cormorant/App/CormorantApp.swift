@@ -165,6 +165,8 @@ struct CormorantApp: App {
                 inbox: SharedInbox(fileURL: run.appending(path: "inbox.json")),
                 spacesSummary: SpacesSummaryFile(fileURL: run.appending(path: "spaces-summary.json")),
                 downloads: DownloadCenter(directory: run.appending(path: "Downloads")),
+                localFiles: LocalFiles(fileURL: run.appending(path: "local-files.json"), copies: run.appending(path: "Opened Files"),
+                                       dropOffs: fileDropOffs),
                 platform: IOSBrowserPlatform(checksSafeBrowsing: false)
             )
         }
@@ -176,8 +178,19 @@ struct CormorantApp: App {
             // Nil in the simulator and under tests (no iCloud entitlement): sync isn't offered there.
             syncCloud: CloudKitSyncCloud.isAvailable ? CloudKitSyncCloud() : nil,
             syncFileURL: .applicationSupportDirectory.appending(path: "Sync/sync-state.json"),
+            localFiles: LocalFiles(fileURL: .applicationSupportDirectory.appending(path: "local-files.json"),
+                                   copies: OpenedFiles.directory() ?? .applicationSupportDirectory.appending(path: "Opened Files"),
+                                   dropOffs: fileDropOffs),
             platform: IOSBrowserPlatform()
         )
+    }
+
+    /// Where iOS leaves a copy of a file opened in Cormorant when the other app can't hand over the
+    /// original (a Mail attachment): the Documents folder's Inbox, or in newer iOS a folder in tmp.
+    /// Moved out at once (`LocalFiles`): Documents is the downloads folder the Files app shows.
+    private static var fileDropOffs: [URL] {
+        [URL.documentsDirectory.appending(path: "Inbox", directoryHint: .isDirectory),
+         URL.temporaryDirectory.appending(path: "\(Bundle.main.bundleIdentifier ?? "dev.baldyeagle.cormorant")-Inbox", directoryHint: .isDirectory)]
     }
 
     /// Live folders' rows, fetched on this device. Under tests nothing reaches GitHub, the Keychain or

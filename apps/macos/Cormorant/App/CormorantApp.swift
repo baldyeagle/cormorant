@@ -154,6 +154,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Nil in a build with signing off (no iCloud entitlement): sync isn't offered there.
             syncCloud: syncs ? CloudKitSyncCloud() : nil,
             syncFileURL: .applicationSupportDirectory.appending(path: "Sync/sync-state.json"),
+            // Web pages opened from the Finder, read again after a relaunch.
+            localFiles: LocalFiles(fileURL: .applicationSupportDirectory.appending(path: "local-files.json")),
             platform: platform
         )
     }

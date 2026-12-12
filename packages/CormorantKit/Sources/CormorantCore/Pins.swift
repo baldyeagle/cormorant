@@ -238,13 +238,16 @@ extension BrowserState {
         return fresh
     }
 
-    /// Closes the tab. Any but a pinned one is archived (`archive(tabID:)`). A pinned tab stays pinned:
+    /// Closes the tab. Any but a pinned one is archived (`archive(tabID:)`), and an ordinary one with a
+    /// page can be reopened, as it was (`reopenClosedTab(now:)`). A pinned tab stays pinned:
     /// it goes back to its pinned page, unloaded (`resetPin`), and if it was the active tab the tab shown
     /// before it is active instead (`tabAfterArchiving`; none when there's no other). Its fresh tab is out
     /// of `recentTabs` until opened again, so closing the next one doesn't come back to it.
     public mutating func close(tabID: UUID, now: Date = .now) {
         guard let tab = tab(tabID), tab.isPinned else {
+            let closed = closing(tabID, now: now)
             archive(tabID: tabID, now: now)
+            if let closed { keep(closed, now: now) }
             return
         }
         if activeTabID == tabID { activeTabID = tabAfterArchiving(tabID) }

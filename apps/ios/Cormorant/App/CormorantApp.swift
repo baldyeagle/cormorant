@@ -55,6 +55,7 @@ struct CormorantApp: App {
             @unknown default: break
             }
         }
+        .commands { KeyboardCommands(store: store) }
     }
 
     private var browser: some View {
@@ -230,5 +231,19 @@ struct CormorantApp: App {
         if isUITesting || isHostingTests { return DefaultBrowserStatus(isLive: false) }
         #endif
         return DefaultBrowserStatus()
+    }
+}
+
+/// A hardware keyboard's shortcuts, on the iPhone and the iPad. Their own `Commands`, so a change to
+/// what they read (the state, on every page load) redraws them and not the whole scene.
+struct KeyboardCommands: Commands {
+    let store: BrowserStore
+
+    var body: some Commands {
+        CommandGroup(after: .newItem) {
+            Button("Reopen Closed Tab") { store.reopenClosedTab() }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(!store.canReopenClosedTab)
+        }
     }
 }

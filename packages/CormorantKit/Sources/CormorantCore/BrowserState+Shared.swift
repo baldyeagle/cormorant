@@ -60,7 +60,7 @@ extension BrowserState {
     /// Replaces the shared part, as merged with another device's. Incognito's tabs and blank tabs stay,
     /// after the shared ones, and so does a folder only they are in. A folder none of the tabs is in
     /// goes, as always (`pruneFolders`). A profile that's gone is erased here as if deleted here
-    /// (`profilesToErase`). The active Space and tab stay if they still exist; when the active tab is
+    /// (`profilesToErase`, `forgetClosedTabs(ofProfile:)`). The active Space and tab stay if they still exist; when the active tab is
     /// gone, the one the Space shows (`tabToShow`) takes its place.
     public mutating func setShared(_ shared: Shared) {
         let incoming = shared.tabs.filter(Self.isShared)
@@ -68,7 +68,10 @@ extension BrowserState {
         let kept = tabs.filter { !Self.isShared($0) && !incomingIDs.contains($0.id) }
         let hadActiveTab = activeTabID != nil
         let remaining = Set(shared.profiles.map(\.id))
-        profilesToErase.append(contentsOf: profiles.map(\.id).filter { !remaining.contains($0) })
+        let gone = profiles.map(\.id).filter { !remaining.contains($0) }
+        profilesToErase.append(contentsOf: gone)
+        // As when deleted here: their tabs closed here go, and their back/forward histories.
+        for profileID in gone { forgetClosedTabs(ofProfile: profileID) }
         spaces = shared.spaces
         profiles = shared.profiles
         tabs = incoming + kept
@@ -78,6 +81,8 @@ extension BrowserState {
         everywhereSettings = shared.everywhereSettings
         archived = shared.archived
         normalize()
+        // Tabs closed here whose archive entry another device restored or deleted.
+        pruneClosedTabs(now: nil)
         if hadActiveTab, activeTabID == nil { activeTabID = tabToShow(inSpace: activeSpaceID) }
     }
 }

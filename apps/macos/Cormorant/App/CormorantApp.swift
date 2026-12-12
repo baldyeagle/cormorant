@@ -253,6 +253,7 @@ struct BrowserCommands: Commands {
             .keyboardShortcut("t")
             Button("Reopen Closed Tab") { store.reopenClosedTab() }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
+                .disabled(!store.canReopenClosedTab)
             Button("Open Location") {
                 if commands.isEditingAddress { commands.isEditingAddress = false } else { commands.editAddress(in: store) }
             }

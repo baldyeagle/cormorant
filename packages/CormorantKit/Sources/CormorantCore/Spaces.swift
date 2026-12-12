@@ -350,6 +350,8 @@ extension BrowserState {
             return nil
         }
         let affected = spaces(usingProfile: profileID).map(\.id)
+        // Their back/forward histories were made in its website data.
+        forgetClosedTabs(ofProfile: profileID)
         profiles.remove(at: index)
         profilesToErase.append(profileID)
         normalize()

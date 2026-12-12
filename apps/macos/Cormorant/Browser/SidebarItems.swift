@@ -179,18 +179,21 @@ private struct FolderRow: View {
     let tabs: [CormorantCore.Tab]
     let context: SidebarContext
     @State private var hovering = false
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
         let store = context.store
         let editor = context.editor
         // Closed on the tab on screen, the folder shows that it holds it.
         let holdsShown = !folder.isOpen && tabs.contains { $0.id == context.shownTabID }
-        HStack(spacing: 9) {
+        HStack(spacing: row.spacing) {
             FolderGlyph(icon: folder.icon, isOpen: folder.isOpen)
             if editor.renaming == folder.id {
                 NameField(name: folder.name) { store.renameFolder(folder.id, to: $0) } done: { editor.renaming = nil }
+                    .fontWeight(row.folderWeight)
             } else {
                 Text(folder.name).lineLimit(1)
+                    .fontWeight(row.folderWeight)
             }
             Spacer(minLength: 0)
         }
@@ -226,38 +229,41 @@ private struct FolderRow: View {
     }
 }
 
-/// A folder, closed or open, with its symbol drawn on it in the Space's color, or (`mark`) any
-/// other mark on its face (`FolderDrawing`).
+/// A folder, closed or open, as wide as the sidebar's density has it, with its symbol drawn on it
+/// in the Space's color, or (`mark`, given the folder's width) any other mark on its face
+/// (`FolderDrawing`).
 struct FolderGlyph<Mark: View>: View {
     let isOpen: Bool
-    let mark: Mark
+    let mark: (CGFloat) -> Mark
     @Environment(\.spaceTint) private var tint
+    @Environment(\.sidebarRow) private var row
 
-    init(isOpen: Bool, @ViewBuilder mark: () -> Mark) {
+    init(isOpen: Bool, @ViewBuilder mark: @escaping (_ width: CGFloat) -> Mark) {
         self.isOpen = isOpen
-        self.mark = mark()
+        self.mark = mark
     }
 
     var body: some View {
-        FolderDrawing(isOpen: isOpen, tint: tint) { mark }
+        FolderDrawing(isOpen: isOpen, tint: tint, width: row.folderWidth) { mark(row.folderWidth) }
             .animation(.snappy(duration: 0.22), value: isOpen)
     }
 }
 
 extension FolderGlyph where Mark == FolderSymbol {
     init(icon: String?, isOpen: Bool) {
-        self.init(isOpen: isOpen) { FolderSymbol(icon: icon) }
+        self.init(isOpen: isOpen) { FolderSymbol(icon: icon, folderWidth: $0) }
     }
 }
 
-/// A folder's chosen SF Symbol, white on its face.
+/// A folder's chosen SF Symbol, white on its face, sized for a folder `folderWidth` wide.
 struct FolderSymbol: View {
     let icon: String?
+    var folderWidth: CGFloat = 18
 
     var body: some View {
         if let icon {
             Image(systemName: icon)
-                .font(.system(size: 7, weight: .bold))
+                .font(.system(size: 7 * folderWidth / 18, weight: .bold))
                 .foregroundStyle(.white)
         }
     }

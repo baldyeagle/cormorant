@@ -66,15 +66,17 @@ private struct LiveFolderHeader: View {
     @Environment(LiveFolders.self) private var liveFolders
     @Environment(SettingsNavigation.self) private var settingsNavigation
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
         // Said again each minute, so the age and the menu's "Updated" keep up.
         TimelineView(.periodic(from: .now, by: 60)) { timeline in
             let status = liveFolders.status(folder.id)
-            HStack(spacing: 9) {
+            HStack(spacing: row.spacing) {
                 LiveFolderGlyph(icon: folder.icon, isOpen: isOpen)
                 Text(verbatim: folder.name)
                     .lineLimit(1)
+                    .fontWeight(row.folderWeight)
                 Spacer(minLength: 0)
                 if liveFolders.isOld(folder.id) {
                     HStack(spacing: 4) {
@@ -126,12 +128,12 @@ struct LiveFolderGlyph: View {
     let isOpen: Bool
 
     var body: some View {
-        FolderGlyph(isOpen: isOpen) {
+        FolderGlyph(isOpen: isOpen) { width in
             if let icon {
-                FolderSymbol(icon: icon)
+                FolderSymbol(icon: icon, folderWidth: width)
             } else {
                 // The source's mark on the folder's face, which tips back with it as it opens.
-                Octicon.markGitHub.image(size: 8).foregroundStyle(.white)
+                Octicon.markGitHub.image(size: 8 * width / 18).foregroundStyle(.white)
             }
         }
         .accessibilityHidden(true)
@@ -143,6 +145,7 @@ private struct LiveFolderContents: View {
     let folder: LiveFolder
     let context: SidebarContext
     @Environment(LiveFolders.self) private var liveFolders
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
         let status = liveFolders.status(folder.id)
@@ -163,7 +166,8 @@ private struct LiveFolderContents: View {
                         .font(.system(size: 12))
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.leading, SidebarRow.indent + 35)
+                        // Under the pull requests' titles: past their padding, icon and spacing.
+                        .padding(.leading, row.indent + SidebarRow.padding + row.folderWidth + row.spacing)
                         .padding(.vertical, 6)
                 }
             }
@@ -175,17 +179,18 @@ private struct LiveFolderContents: View {
 private struct SignInRow: View {
     @State private var hovering = false
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: row.spacing) {
             Image(systemName: "person.crop.circle.badge.plus")
-                .frame(width: 18)
+                .frame(width: row.folderWidth)
             Text("Sign In to GitHub")
             Spacer(minLength: 0)
         }
         .foregroundStyle(.secondary)
         .rowStyle(isActive: false, hovering: hovering)
-        .padding(.leading, SidebarRow.indent)
+        .padding(.leading, row.indent)
         .onHover { hovering = $0 }
         .onTapGesture { openWindow(id: GitHubSignInView.windowID) }
         .accessibilityElement(children: .combine)
@@ -201,17 +206,18 @@ private struct PullRequestRow: View {
     let context: SidebarContext
     @State private var hovering = false
     @Environment(LiveFolders.self) private var liveFolders
+    @Environment(\.sidebarRow) private var row
 
     var body: some View {
         // The row's own tab is on screen, whatever page of the pull request it's on.
         let shownTab = context.shownTabID.flatMap { context.store.state.tab($0) }
         let isShown = shownTab?.liveFolderID == folder.id && shownTab?.liveFolderItemID == pullRequest.id
         let kind = GitHubColor.kind(pullRequest)
-        HStack(alignment: .firstTextBaseline, spacing: 9) {
+        HStack(alignment: .firstTextBaseline, spacing: row.spacing) {
             kind.octicon.image(size: 14)
                 .foregroundStyle(kind.color)
                 .alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2.5 }
-                .frame(width: 18)
+                .frame(width: row.folderWidth)
                 .help(LiveFolderWording.kindLabel(pullRequest))
             VStack(alignment: .leading, spacing: 0) {
                 // Written by whoever opened the pull request: never read as Markdown.
@@ -226,11 +232,11 @@ private struct PullRequestRow: View {
                     Spacer(minLength: 2)
                     PullRequestMarks(pullRequest: pullRequest)
                 }
-                .font(.system(size: 11))
+                .font(.system(size: row.subtitleSize))
             }
         }
         .rowStyle(isActive: isShown, hovering: hovering)
-        .padding(.leading, SidebarRow.indent)
+        .padding(.leading, row.indent)
         .onHover { hovering = $0 }
         .onTapGesture {
             guard pullRequest.hasGitHubURL else { return }

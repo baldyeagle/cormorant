@@ -1,4 +1,5 @@
 import AppKit
+import CormorantCore
 import WebKit
 
 /// Pictures of a tab's recent pages, by back/forward item, for the back/forward swipe to show the page
@@ -44,6 +45,11 @@ final class BackForwardPictures {
             pictures.append((WeakItem(item: item), image))
             if pictures.count > Self.kept { pictures.removeFirst(pictures.count - Self.kept) }
         }
+    }
+
+    /// Drops one waiting to be taken.
+    func cancelPending() {
+        pending?.cancel()
     }
 
     /// For a tab out of sight: only the pages a swipe would go to from where it is.
@@ -109,13 +115,14 @@ final class PageSwipeScript: NSObject, WKScriptMessageHandler {
 }
 
 /// Lets clicks and scrolls through to the page under it.
-private final class PassThroughView: NSView {
+private class PassThroughView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 /// The back/forward swipe over the page. Back slides the page off to the right, over a picture of the
 /// page before it; forward slides a picture of the next page in over it. Back on a tab's first page
-/// closes the tab, over a picture of the tab that will show. WebKit's own swipe is off (`MacTabChrome`).
+/// closes the tab, over a picture of the tab that will show. A circle rides beside the moving edge
+/// (`SwipeMark`), an arrow (an X where the swipe closes the tab) that fills in as letting go would go. WebKit's own swipe is off (`MacTabChrome`).
 final class PageSwipe {
     /// What the swipe needs of the tab on screen.
     struct Target {
@@ -147,8 +154,70 @@ final class PageSwipe {
         let picture: CALayer
         let dim: CALayer
         let edge: CAGradientLayer
-        let pill: NSView?
+        let mark: MarkView
         var armed = false
+        /// Let go, and on its way to where it goes.
+        var going = false
+    }
+
+    /// The circle beside the sliding page (`SwipeMark`): an arrow, or an X on a swipe that closes the
+    /// tab. Over the page and the picture both, clipped to where the page sits.
+    private final class MarkView: PassThroughView {
+        let circle = CALayer()
+        let glyph = CALayer()
+        /// Up and down, where the pointer was as the swipe began (`follow(pointer:)`).
+        private var centerY: CGFloat
+
+        static let size: CGFloat = 60
+
+        init(frame: NSRect, symbol: SwipeMark.Symbol, scale: CGFloat) {
+            centerY = frame.height / 2
+            super.init(frame: frame)
+            wantsLayer = true
+            layer?.cornerRadius = 10
+            layer?.cornerCurve = .continuous
+            layer?.masksToBounds = true
+            circle.bounds = CGRect(x: 0, y: 0, width: Self.size, height: Self.size)
+            circle.cornerRadius = Self.size / 2
+            circle.backgroundColor = .clear
+            circle.shadowColor = NSColor.black.cgColor
+            circle.shadowOpacity = 0
+            circle.shadowRadius = 5
+            circle.shadowOffset = CGSize(width: 0, height: -2)
+            circle.shadowPath = CGPath(ellipseIn: circle.bounds, transform: nil)
+            let name = switch symbol {
+            case .backArrow: "arrow.left"
+            case .forwardArrow: "arrow.right"
+            case .close: "xmark"
+            }
+            let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [.white])))
+            glyph.contents = image?.layerContents(forContentsScale: scale)
+            glyph.contentsScale = scale
+            glyph.contentsGravity = .center
+            glyph.frame = circle.bounds
+            glyph.opacity = 0
+            circle.addSublayer(glyph)
+            layer?.addSublayer(circle)
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+        /// Puts it at the pointer's height (a point in the window), kept clear of the top and bottom.
+        /// Once it's in the window.
+        func follow(pointer: NSPoint) {
+            let y = convert(pointer, from: nil).y
+            centerY = min(max(y, Self.size), max(bounds.height - Self.size, Self.size))
+        }
+
+        func show(_ mark: SwipeMark) {
+            circle.position = CGPoint(x: mark.centerX, y: centerY)
+            // The black and the symbol fade apart, so the symbol isn't dimmed twice.
+            circle.backgroundColor = NSColor.black.withAlphaComponent(mark.fill).cgColor
+            circle.shadowOpacity = Float(0.35 * mark.fill)
+            glyph.opacity = Float(mark.glyph)
+        }
     }
 
     private unowned let host: NSView
@@ -173,6 +242,10 @@ final class PageSwipe {
     /// The page is where the swipe moved it, not where layout puts it.
     var isSwiping: Bool { swipe != nil }
 
+    /// The picture of where a swipe went is over the page until that page draws: a picture of the
+    /// page now could be of the one that was left.
+    var isCovering: Bool { cover != nil }
+
     init(host: NSView, page: NSView, target: @escaping () -> Target?, restingFrame: @escaping () -> NSRect,
          isOverPage: @escaping (NSEvent) -> Bool) {
         self.host = host
@@ -191,8 +264,10 @@ final class PageSwipe {
         }
         guard event.momentumPhase.isEmpty else { return swallowsMomentum }
         if event.phase == .began {
+            // The picture of where the last swipe went stays until that page has drawn: it's in the page
+            // view, so it scrolls nowhere but slides with the page in a new swipe. Taking it off here
+            // showed the page that was left, still on screen while the new one loaded.
             cancel()
-            removeCover()
             swallowsMomentum = false
             if isOverPage(event), target() != nil { gesture = Gesture() }
             return false
@@ -234,22 +309,25 @@ final class PageSwipe {
         if swipe == nil {
             let pageAnswered = target.script.lastUnused >= current.began
                 || Date.now.timeIntervalSince(current.began) > Self.pageAnswer
-            guard pageAnswered, abs(current.across) > Self.start, begin(back: current.across > 0, on: target)
+            guard pageAnswered, abs(current.across) > Self.start,
+                  begin(back: current.across > 0, on: target, pointer: event.locationInWindow)
             else { return false }
         }
         show(progress: progress(of: current.across))
         return true
     }
 
-    /// Puts the page back where it was, at once: the window lost focus, or a new gesture began.
+    /// Puts the page back where it was, at once: the window lost focus, or a new gesture began. A swipe
+    /// let go and still sliding off goes there now instead, rather than back.
     func cancel() {
         gesture = nil
-        if swipe != nil { tearDown() }
+        guard let swipe else { return }
+        if swipe.going { arrive(swipe) } else { tearDown() }
     }
 
-    /// Keeps the picture over the page where the page is, as layout moves it.
+    /// Keeps the picture over the page as layout resizes it.
     func placeCover() {
-        cover?.frame = restingFrame()
+        cover?.frame = page.bounds
     }
 
     private func progress(of across: CGFloat) -> CGFloat {
@@ -258,7 +336,8 @@ final class PageSwipe {
         return min(max(toward / max(restingFrame().width, 1), 0), 1)
     }
 
-    private func begin(back: Bool, on target: Target) -> Bool {
+    /// `pointer`: where the pointer is in the window, for the circle's height.
+    private func begin(back: Bool, on target: Target, pointer: NSPoint) -> Bool {
         let webView = target.webView
         let kind: Kind
         let image: NSImage?
@@ -273,8 +352,9 @@ final class PageSwipe {
         } else {
             return false
         }
-        // For a swipe back to this page later.
-        target.pictures.takePicture()
+        // For a swipe back to this page later. Not while the last swipe's picture is up: the page under
+        // it may still be the one that was left, and would be pictured as this one.
+        if cover == nil { target.pictures.takePicture() }
 
         let frame = restingFrame()
         let stage = PassThroughView(frame: frame)
@@ -309,53 +389,56 @@ final class PageSwipe {
             stage.layer?.addSublayer(edge)
             host.addSubview(stage, positioned: .below, relativeTo: page)
         }
-        var pill: NSView?
-        if kind == .close {
-            let label = NSTextField(labelWithString: "✕  Close Tab")
-            label.font = .systemFont(ofSize: 12, weight: .semibold)
-            label.textColor = .white
-            let size = label.intrinsicContentSize
-            let background = NSView(frame: NSRect(x: 12, y: (frame.height - 28) / 2, width: size.width + 22, height: 28))
-            background.wantsLayer = true
-            background.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.6).cgColor
-            background.layer?.cornerRadius = 14
-            label.frame = NSRect(x: 11, y: (28 - size.height) / 2, width: size.width, height: size.height)
-            background.addSubview(label)
-            background.alphaValue = 0.55
-            stage.addSubview(background)
-            pill = background
+        let symbol: SwipeMark.Symbol = switch kind {
+        case .back: .backArrow
+        case .forward: .forwardArrow
+        case .close: .close
         }
-        swipe = Swipe(kind: kind, target: target, stage: stage, picture: picture, dim: dim, edge: edge, pill: pill)
+        let mark = MarkView(frame: frame, symbol: symbol, scale: host.window?.backingScaleFactor ?? 2)
+        host.addSubview(mark, positioned: .above, relativeTo: kind == .forward ? stage : page)
+        mark.follow(pointer: pointer)
+        swipe = Swipe(kind: kind, target: target, stage: stage, picture: picture, dim: dim, edge: edge, mark: mark)
         return true
     }
 
-    /// Where everything sits `progress` of the way (0 to 1) to where the swipe goes.
-    private func place(_ swipe: Swipe, at progress: CGFloat) {
+    /// Where everything sits `progress` of the way (0 to 1) to where the swipe goes. `leaving`: it's
+    /// going there now, and the circle goes as it does.
+    @discardableResult
+    private func place(_ swipe: Swipe, at progress: CGFloat, leaving: Bool = false) -> SwipeMark {
         let frame = restingFrame()
         let width = frame.width
+        let movingEdge: CGFloat
         switch swipe.kind {
         case .back, .close:
             page.frame.origin.x = frame.minX + width * progress
             swipe.picture.frame.origin.x = -0.24 * width * (1 - progress)
             swipe.dim.opacity = Float(0.18 * (1 - progress))
             swipe.edge.frame.origin.x = width * progress - swipe.edge.frame.width
+            movingEdge = width * progress
         case .forward:
             swipe.picture.frame.origin.x = width * (1 - progress)
             swipe.dim.opacity = Float(0.18 * progress)
             swipe.edge.frame.origin.x = width * (1 - progress) - swipe.edge.frame.width
+            movingEdge = width * (1 - progress)
         }
+        var mark = SwipeMark(direction: swipe.kind == .forward ? .forward : .back, closes: swipe.kind == .close,
+                             progress: progress, commit: Self.commit, width: width, movingEdge: movingEdge,
+                             size: MarkView.size)
+        if leaving { (mark.fill, mark.glyph) = (0, 0) }
+        swipe.mark.show(mark)
+        return mark
     }
 
     private func show(progress: CGFloat) {
         guard var current = swipe else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        place(current, at: progress)
+        let mark = place(current, at: progress)
         CATransaction.commit()
         if current.kind == .close {
-            let armed = progress >= Self.commit
-            current.pill?.alphaValue = armed ? 1 : 0.55
-            // The trackpad clicks when letting go would close the tab, and again if it no longer would.
+            let armed = mark.isArmed
+            // The X goes solid and the trackpad clicks when letting go would close the tab, and again if
+            // it no longer would.
             if armed != current.armed {
                 NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
                 current.armed = armed
@@ -373,6 +456,7 @@ final class PageSwipe {
         let goes = !cancelled && (progress(of: across) >= Self.commit && toward > -Self.flick
             || distance > 40 && toward > Self.flick)
         let duration = goes ? 0.16 : 0.2
+        swipe?.going = goes
         NSAnimationContext.runAnimationGroup { context in
             context.duration = duration
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -380,7 +464,7 @@ final class PageSwipe {
             CATransaction.begin()
             CATransaction.setAnimationDuration(duration)
             CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-            place(current, at: goes ? 1 : 0)
+            place(current, at: goes ? 1 : 0, leaving: goes)
             CATransaction.commit()
         } completionHandler: { [weak self] in
             MainActor.assumeIsolated {
@@ -390,20 +474,22 @@ final class PageSwipe {
         }
     }
 
-    /// Goes there, with the picture of where it went up until the page itself has drawn.
+    /// Goes there, with the picture of where it went up until the page itself has drawn. The picture is
+    /// on top in the page view (which rounds its corners), so a swipe started before then moves it with
+    /// the page.
     private func arrive(_ swipe: Swipe) {
         removeCover()
-        let cover = PassThroughView(frame: restingFrame())
+        tearDown()
+        let cover = PassThroughView(frame: page.bounds)
+        cover.autoresizingMask = [.width, .height]
         cover.wantsLayer = true
-        cover.layer?.cornerRadius = 10
-        cover.layer?.cornerCurve = .continuous
-        cover.layer?.masksToBounds = true
         cover.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
         cover.layer?.contents = swipe.picture.contents
         cover.layer?.contentsGravity = .resize
-        host.addSubview(cover, positioned: .above, relativeTo: page)
+        page.addSubview(cover)
         self.cover = cover
-        tearDown()
+        // One about to be taken (the swipe's own fingers lifting) would be of the page being left.
+        swipe.target.pictures.cancelPending()
         let webView = swipe.target.webView
         let script = swipe.target.script
         let leaving = webView.backForwardList.currentItem
@@ -449,7 +535,11 @@ final class PageSwipe {
 
     private func tearDown() {
         swipe?.stage.removeFromSuperview()
+        swipe?.mark.removeFromSuperview()
         swipe = nil
+        // Mid-slide, the slide's own animation would keep showing the page where it was headed.
+        page.layer?.removeAnimation(forKey: "position")
+        page.layer?.removeAnimation(forKey: "bounds")
         page.frame = restingFrame()
     }
 }

@@ -848,11 +848,11 @@ private struct PageArea: NSViewRepresentable {
                 if event.type == .rightMouseDown { return event }
                 if event.type == .leftMouseDown {
                     // Picture the page now, in case the click is on a link and it goes.
-                    if isOverPage(event) { swipeTarget()?.pictures.takePicture() }
+                    if isOverPage(event), !swipe.isCovering { swipeTarget()?.pictures.takePicture() }
                     return event
                 }
                 if swipe.handle(event) { return nil }
-                if event.phase == .ended || event.momentumPhase == .ended, isOverPage(event) {
+                if event.phase == .ended || event.momentumPhase == .ended, isOverPage(event), !swipe.isCovering {
                     swipeTarget()?.pictures.takePicture(after: .milliseconds(300))
                 }
                 return event

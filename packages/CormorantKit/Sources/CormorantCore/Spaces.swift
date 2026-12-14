@@ -171,6 +171,7 @@ extension BrowserState {
         }
         normalizePins()
         normalizeFolders()
+        normalizeSplits()
         normalizeLiveFolders()
         if let activeTabID, !tabs.contains(where: { $0.id == activeTabID }) {
             self.activeTabID = nil
@@ -291,6 +292,7 @@ extension BrowserState {
         let doomed = tabs.filter { $0.spaceID == spaceID }
         tabs.removeAll { $0.spaceID == spaceID }
         folders.removeAll { $0.spaceID == spaceID }
+        pruneSplits()
         archived.append(contentsOf: doomed.compactMap { ArchivedTab(archiving: $0, at: now) })
         trimArchive()
         spaces.remove(at: index)
@@ -313,6 +315,8 @@ extension BrowserState {
               tabs[index].spaceID != spaceID, !tabs[index].isIncognito else { return nil }
         let from = tabs[index].spaceID
         if activeTabID == tabID { activeTabID = tabAfterArchiving(tabID) }
+        // Out of its split, which stays in the Space it left.
+        takeOutOfSplit(tabID)
         tabs[index].spaceID = spaceID
         tabs[index].lastViewedAt = now
         tabs[index].folderID = nil

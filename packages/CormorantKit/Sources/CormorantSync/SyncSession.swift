@@ -102,13 +102,13 @@ public struct SyncSession: Codable, Sendable, Equatable {
             outgoing.saves.append(sealed)
             outgoing.records[name] = (id, record)
         }
-        // A folder only goes with a tab that's in it: sent alone (its tab too big to send, or waiting),
+        // A folder or split only goes with a tab that's in it: sent alone (its tab too big to send, or waiting),
         // the other devices would delete it as unused, and this one would send it again, forever.
         var used = Set<SyncRecordID>()
         let tabs = ledger.baseline.filter { $0.key.kind == .tab }.map { ($0.key, $0.value) }
             + outgoing.records.values.filter { $0.id.kind == .tab }.map { ($0.id, $0.record) }
         for (id, record) in tabs { used.formUnion(record.requirements(id: id)) }
-        for (name, sent) in outgoing.records where sent.id.kind == .folder && !used.contains(sent.id) {
+        for (name, sent) in outgoing.records where sent.id.kind.isMadeOfTabs && !used.contains(sent.id) {
             outgoing.records[name] = nil
             outgoing.saves.removeAll { $0.name == name }
         }

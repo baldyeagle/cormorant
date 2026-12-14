@@ -126,6 +126,13 @@ extension TabSession {
             open.append(LinkMenuAction(title: "Open in Background Tab", systemImage: "square.on.square") { [weak self] in
                 self?.openInBackgroundTab(url)
             })
+            // Beside this page, which stays on screen (`SplitPages`).
+            if canOpenLinkInSplit?() == true {
+                open.append(LinkMenuAction(title: "Open in Split View", systemImage: "rectangle.split.1x2") { [weak self] in
+                    guard let self, onOpenInSplit?(url) == true else { return }
+                    ui.setBarCollapsed(false)
+                })
+            }
             // From an Incognito tab, New Tab and Background Tab open in Incognito already.
             if !isIncognito {
                 open.append(LinkMenuAction(title: "Open in Incognito", systemImage: "eyeglasses",

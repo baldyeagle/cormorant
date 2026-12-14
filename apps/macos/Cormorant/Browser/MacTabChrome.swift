@@ -22,6 +22,7 @@ final class MacTabChrome: NSObject, TabChrome, WKUIDelegate {
         let contentController = webView.configuration.userContentController
         contentController.addUserScript(PageSwipeScript.script)
         contentController.add(swipeScript, contentWorld: .defaultClient, name: PageSwipeScript.messageName)
+        (webView as? PageWebView)?.onWillOpenMenu = { [weak self] menu, _ in self?.addSplitItem(to: menu) }
         observations = [
             webView.observe(\.effectiveAppearance) { [weak session] _, _ in
                 MainActor.assumeIsolated { session?.pageBackgroundDidChange() }
@@ -91,6 +92,28 @@ final class MacTabChrome: NSObject, TabChrome, WKUIDelegate {
         guard click.modifierFlags.contains(.command) else { return nil }
         return NewTabRequest(inBackground: !click.modifierFlags.contains(.shift))
     }
+
+    /// A link's menu: Open Link in Split View after WebKit's Open Link in New Window (which opens a tab
+    /// here, so it's called that). It's that item chosen, with the tab to open it as a pane beside this one.
+    private func addSplitItem(to menu: NSMenu) {
+        guard let index = menu.items.firstIndex(where: { $0.identifier?.rawValue == Self.openLinkInNewWindow })
+        else { return }
+        let original = menu.items[index]
+        original.title = "Open Link in New Tab"
+        guard session?.canOpenLinkInSplit?() == true else { return }
+        let item = NSMenuItem(title: "Open Link in Split View", action: #selector(openLinkInSplit(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = original
+        menu.insertItem(item, at: index + 1)
+    }
+
+    @objc private func openLinkInSplit(_ item: NSMenuItem) {
+        guard let original = item.representedObject as? NSMenuItem, let action = original.action else { return }
+        session?.nextChildOpensInSplitUntil = .now + 2
+        NSApp.sendAction(action, to: original.target, from: original)
+    }
+
+    private static let openLinkInNewWindow = "WKMenuItemIdentifierOpenLinkInNewWindow"
 
     func tabDidBecomeActive() {}
     func tabDidResignActive() {

@@ -32,6 +32,7 @@ extension BrowserState {
         let policy = policy ?? space.archivePolicy
         return policy.tabsDue(in: tabs.filter { $0.spaceID == spaceID }, activeTabID: activeTabID, now: now)
             + foldersDue(inSpace: spaceID, policy: policy, now: now).flatMap { tabs(inFolder: $0.id) }
+            + splitsDue(inSpace: spaceID, policy: policy, now: now).flatMap { tabs(inSplit: $0.id) }
     }
 }
 

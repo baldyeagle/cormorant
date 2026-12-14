@@ -92,23 +92,27 @@ public struct ClosedFolder: Sendable {
     let activeTabID: UUID?
 }
 
-/// One entry of a list of a Space's tabs: a tab, or a folder with its tabs.
+/// One entry of a list of a Space's tabs: a tab, a folder with its tabs, or a split with its panes'.
 public enum SidebarItem: Identifiable, Hashable, Sendable {
     case tab(Tab)
     case folder(Folder, tabs: [Tab])
+    /// Its panes' tabs in order. Only a split that shows (`shownSplit(of:)`): one with a single tab
+    /// here lists as that tab.
+    case split(Split, tabs: [Tab])
 
     public var id: UUID {
         switch self {
         case .tab(let tab): tab.id
         case .folder(let folder, _): folder.id
+        case .split(let split, _): split.id
         }
     }
 
-    /// Every tab in it: the one, or the folder's.
+    /// Every tab in it: the one, the folder's, or the split's.
     public var tabs: [Tab] {
         switch self {
         case .tab(let tab): [tab]
-        case .folder(_, let tabs): tabs
+        case .folder(_, let tabs), .split(_, let tabs): tabs
         }
     }
 }
@@ -160,10 +164,19 @@ extension BrowserState {
         tilePins(inSpace: spaceID).map(SidebarItem.tab) + pinnedList(inSpace: spaceID)
     }
 
-    /// `tabs` with each folder's tabs gathered under it where the first of them is.
+    /// `tabs` with each folder's tabs gathered under it where the first of them is, and each split's
+    /// that shows (two or more of its tabs among `tabs`) as one entry there, its panes in order.
     private func grouped(_ tabs: [Tab]) -> [SidebarItem] {
         var items: [SidebarItem] = [], seen = Set<UUID>()
+        var splitCounts: [UUID: Int] = [:]
+        for tab in tabs { if let splitID = tab.splitID { splitCounts[splitID, default: 0] += 1 } }
+        let listed = Set(tabs.map(\.id))
         for tab in tabs {
+            if let splitID = tab.splitID, splitCounts[splitID, default: 0] > 1, let split = split(splitID) {
+                guard seen.insert(splitID).inserted else { continue }
+                items.append(.split(split, tabs: self.tabs.filter { $0.splitID == splitID && listed.contains($0.id) }))
+                continue
+            }
             guard let folderID = tab.folderID, let folder = folder(folderID) else {
                 items.append(.tab(tab))
                 continue
@@ -180,7 +193,10 @@ extension BrowserState {
     /// pinned list. Returns the folder, or nil for an unknown or Incognito tab.
     @discardableResult
     public mutating func newFolder(with tabID: UUID, name: String = Folder.defaultName, now: Date = .now) -> Folder? {
-        guard let index = tabs.firstIndex(where: { $0.id == tabID }), !tabs[index].isIncognito else { return nil }
+        guard tab(tabID)?.isIncognito == false else { return nil }
+        // A folder's tab is in no split.
+        takeOutOfSplit(tabID)
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return nil }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let folder = Folder(spaceID: tabs[index].spaceID, name: trimmed.isEmpty ? Folder.defaultName : trimmed, createdAt: now)
         folders.append(folder)
@@ -203,6 +219,7 @@ extension BrowserState {
     @discardableResult
     public mutating func addToFolder(_ tabID: UUID, _ folderID: UUID, now: Date = .now) -> Bool {
         guard canAdd(tabID, toFolder: folderID) else { return false }
+        takeOutOfSplit(tabID)
         let pinned = isPinnedFolder(folderID)
         let tab = tab(tabID)!
         if pinned, !tab.isPinned {

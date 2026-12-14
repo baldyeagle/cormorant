@@ -84,6 +84,8 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
     /// `LiveFolders.swift`.
     public var liveFolderID: UUID?
     public var liveFolderItemID: String?
+    /// The split it's a pane of (see `Splits.swift`). Nil when in none.
+    public var splitID: UUID?
 
     public init(
         id: UUID = UUID(),
@@ -99,7 +101,8 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
         pinPlace: PinPlace = .tile,
         folderID: UUID? = nil,
         liveFolderID: UUID? = nil,
-        liveFolderItemID: String? = nil
+        liveFolderItemID: String? = nil,
+        splitID: UUID? = nil
     ) {
         self.id = id
         self.spaceID = spaceID
@@ -115,6 +118,7 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
         self.folderID = folderID
         self.liveFolderID = liveFolderID
         self.liveFolderItemID = liveFolderItemID
+        self.splitID = splitID
     }
 
     /// A live folder's row's tab (`liveFolderID`).
@@ -216,7 +220,8 @@ extension Tab {
             pinPlace: (try? container.decodeIfPresent(PinPlace.self, forKey: .pinPlace)) ?? .tile,
             folderID: try? container.decodeIfPresent(UUID.self, forKey: .folderID),
             liveFolderID: try? container.decodeIfPresent(UUID.self, forKey: .liveFolderID),
-            liveFolderItemID: try? container.decodeIfPresent(String.self, forKey: .liveFolderItemID)
+            liveFolderItemID: try? container.decodeIfPresent(String.self, forKey: .liveFolderItemID),
+            splitID: try? container.decodeIfPresent(UUID.self, forKey: .splitID)
         )
     }
 }

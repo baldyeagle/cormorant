@@ -10,15 +10,17 @@ import Foundation
 // Pins show in `tabs` order and the other tabs the other way (`listedTabs`), so "before" an
 // unpinned tab is after it in `tabs`.
 
-/// What's dragged: a tab (a tile, a row, a row in a folder), a folder with its tabs, or a live folder.
+/// What's dragged: a tab (a tile, a row, a row in a folder), a folder with its tabs, a split with its
+/// tabs, or a live folder.
 public enum SidebarDrag: Hashable, Sendable {
     case tab(UUID)
     case folder(UUID)
+    case split(UUID)
     case liveFolder(UUID)
 
     public var id: UUID {
         switch self {
-        case .tab(let id), .folder(let id), .liveFolder(let id): id
+        case .tab(let id), .folder(let id), .split(let id), .liveFolder(let id): id
         }
     }
 }
@@ -68,11 +70,15 @@ public enum SidebarDrop: Hashable, Sendable {
     case tabs(before: UUID?)
     /// In the folder, before one of its tabs.
     case folder(UUID, before: UUID?)
+    /// Onto one of the other tabs, or a split, to show beside it on `side`: a split with it, or in its
+    /// split before its first pane or after its last.
+    case split(with: UUID, side: SplitSide = .after)
 
-    /// What it lands before, if anything.
+    /// What it lands before, if anything; for `split(with:)`, what it lands on.
     var anchor: UUID? {
         switch self {
         case .tiles(let before), .pinnedList(let before), .tabs(let before), .folder(_, let before): before
+        case .split(let target, _): target
         }
     }
 }
@@ -105,6 +111,8 @@ extension BrowserState {
                 case .folder(let pinnedFolder, let tabs): members[pinnedFolder.id] = tabs.map(\.id)
                 // (As `resetPin` keeps it.)
                 case .tab(let tab): pins[tab.id] = PinnedOrder.Pin(createdAt: tab.createdAt, url: tab.pinnedURL ?? tab.url)
+                // Pins are in no split.
+                case .split: break
                 }
             }
             orders[folder.spaceID] = PinnedOrder(items: items.map(\.id), members: members, pins: pins)
@@ -196,6 +204,10 @@ extension BrowserState {
     /// among the other tabs, into the pinned list only if a tab of it can be pinned; a live folder only
     /// in the pinned list. Before itself is where it is: it can go there, and `drop` leaves it.
     public func canDrop(_ drag: SidebarDrag, at drop: SidebarDrop) -> Bool {
+        if case .split(let target, let side) = drop {
+            guard case .tab(let tabID) = drag else { return false }
+            return canSplitByDrop(tabID, onto: target, side: side)
+        }
         guard let spaceID = spaceID(of: drag), isPlace(drop, inSpace: spaceID) else { return false }
         switch drag {
         case .tab(let tabID):
@@ -207,11 +219,14 @@ extension BrowserState {
             return !landsPinned(drop) || tab.isPinned || canPin(tabID)
         case .folder(let folderID):
             switch drop {
-            case .tiles, .folder: return false
+            case .tiles, .folder, .split: return false
             case .tabs: return true
             case .pinnedList:
                 return tabs.contains { $0.folderID == folderID && ($0.isPinned || canPin($0.id)) }
             }
+        case .split:
+            if case .tabs = drop { return true }
+            return false
         case .liveFolder:
             if case .pinnedList = drop { return true }
             return false
@@ -224,6 +239,9 @@ extension BrowserState {
     @discardableResult
     public mutating func drop(_ drag: SidebarDrag, at drop: SidebarDrop, now: Date = .now) -> Bool {
         guard drop.anchor != drag.id, canDrop(drag, at: drop), let spaceID = spaceID(of: drag) else { return false }
+        if case .split(let target, let side) = drop, case .tab(let tabID) = drag {
+            return splitByDrop(tabID, onto: target, side: side, now: now)
+        }
         // The pinned list as it'll show, live folders among its tabs and folders.
         var order = pinnedEntries(inSpace: spaceID).map { (id: $0.id, isLive: $0.isLive) }
         // A live folder following a tab or folder that isn't here (not synced yet) keeps its place.
@@ -265,6 +283,8 @@ extension BrowserState {
         let pinned = landsPinned(drop)
         switch drag {
         case .tab(let tabID):
+            // Out of its split, which ends if that leaves one tab in it.
+            takeOutOfSplit(tabID)
             let from = tabs.firstIndex { $0.id == tabID }!
             var tab = tabs.remove(at: from)
             if pinned, !tab.isPinned {
@@ -290,6 +310,11 @@ extension BrowserState {
             let block = tabs.filter { $0.folderID == folderID }
             tabs.removeAll { $0.folderID == folderID }
             tabs.insert(contentsOf: block, at: index(placing: drop, pinned: pinned) ?? min(from, tabs.endIndex))
+        case .split(let splitID):
+            guard let from = tabs.firstIndex(where: { $0.splitID == splitID }) else { return }
+            let block = tabs.filter { $0.splitID == splitID }
+            tabs.removeAll { $0.splitID == splitID }
+            tabs.insert(contentsOf: block, at: index(placing: drop, pinned: pinned) ?? min(from, tabs.endIndex))
         case .liveFolder:
             return
         }
@@ -301,6 +326,7 @@ extension BrowserState {
         switch drag {
         case .tab(let tabID): tab(tabID)?.spaceID
         case .folder(let folderID): folder(folderID)?.spaceID
+        case .split(let splitID): split(splitID)?.spaceID
         case .liveFolder(let folderID): liveFolder(folderID)?.spaceID
         }
     }
@@ -309,13 +335,14 @@ extension BrowserState {
     private func landsPinned(_ drop: SidebarDrop) -> Bool {
         switch drop {
         case .tiles, .pinnedList: true
-        case .tabs: false
+        case .tabs, .split: false
         case .folder(let folderID, _): isPinnedFolder(folderID)
         }
     }
 
     /// Whether the place is in the Space, and what it goes before is in that place.
     private func isPlace(_ drop: SidebarDrop, inSpace spaceID: UUID) -> Bool {
+        if case .split = drop { return false }
         if case .folder(let folderID, _) = drop, folder(folderID)?.spaceID != spaceID { return false }
         guard let anchor = drop.anchor else { return true }
         if let live = liveFolder(anchor) {
@@ -327,14 +354,20 @@ extension BrowserState {
             switch drop {
             case .pinnedList: return isPinnedFolder(anchor)
             case .tabs: return !isPinnedFolder(anchor)
-            case .tiles, .folder: return false
+            case .tiles, .folder, .split: return false
             }
+        }
+        if let anchorSplit = split(anchor) {
+            guard case .tabs = drop else { return false }
+            return anchorSplit.spaceID == spaceID && tabs.count(where: { $0.splitID == anchor }) > 1
         }
         guard let tab = tab(anchor), tab.spaceID == spaceID else { return false }
         switch drop {
+        case .split: return false
         case .tiles: return tab.isPinned && tab.pinPlace == .tile
         case .pinnedList: return tab.isPinned && tab.pinPlace == .list && tab.folderID == nil
-        case .tabs: return !tab.isPinned && tab.folderID == nil
+        // A split's tab lists as its split, which is what it goes before.
+        case .tabs: return !tab.isPinned && tab.folderID == nil && shownSplit(of: tab.id) == nil
         case .folder(let folderID, _): return tab.folderID == folderID
         }
     }
@@ -342,9 +375,9 @@ extension BrowserState {
     /// Where in `tabs` what's dropped goes, with it out of `tabs`; nil when what it goes before has
     /// gone with it (a folder it emptied), for it to stay where it was.
     private func index(placing drop: SidebarDrop, pinned: Bool) -> Int? {
-        // A folder's tabs in `tabs`; a tab alone.
+        // A folder's or split's tabs in `tabs`; a tab alone.
         func indices(of id: UUID) -> [Int] {
-            tabs.indices.filter { tabs[$0].id == id || tabs[$0].folderID == id }
+            tabs.indices.filter { tabs[$0].id == id || tabs[$0].folderID == id || tabs[$0].splitID == id }
         }
         switch drop {
         case .tiles(let before), .pinnedList(let before):
@@ -354,6 +387,8 @@ extension BrowserState {
             // Last as listed is first in `tabs`; before one as listed is after its last in `tabs`.
             guard let before else { return 0 }
             return indices(of: before).last.map { $0 + 1 }
+        case .split:
+            return nil
         case .folder(let folderID, let before):
             if let before {
                 return tabs.firstIndex { $0.id == before }.map { pinned ? $0 : $0 + 1 }
@@ -361,5 +396,63 @@ extension BrowserState {
             let members = tabs.indices.filter { tabs[$0].folderID == folderID }
             return pinned ? members.last.map { $0 + 1 } : members.first
         }
+    }
+}
+
+// MARK: - Dropping a tab onto another to split
+
+extension BrowserState {
+    /// The pane a tab dropped onto `target` on `side` goes beside: the tab, or the split's first or last.
+    private func splitPane(for target: UUID, side: SplitSide) -> UUID? {
+        if let split = split(target) {
+            let panes = tabs(inSplit: split.id)
+            return panes.count > 1 ? (side == .before ? panes.first?.id : panes.last?.id) : nil
+        }
+        return tab(target)?.id
+    }
+
+    /// Whether dropping the tab onto `target` (one of the other tabs, not one in a folder or a split's, or a
+    /// split with room) would split it there: the tab one of the same Space's other tabs (in a folder is
+    /// fine: it leaves it), not already in that split.
+    func canSplitByDrop(_ tabID: UUID, onto target: UUID, side: SplitSide = .after) -> Bool {
+        guard let paneID = splitPane(for: target, side: side) else { return false }
+        // Onto a tab of a split that shows, its split is the target.
+        if split(target) == nil, shownSplit(of: paneID) != nil { return false }
+        return canDrop(tabID, beside: paneID)
+    }
+
+    /// Splits the tab beside `target` (`canSplitByDrop`), out of any folder it was in.
+    private mutating func splitByDrop(_ tabID: UUID, onto target: UUID, side: SplitSide, now: Date) -> Bool {
+        guard let paneID = splitPane(for: target, side: side) else { return false }
+        return drop(tabID, beside: paneID, side: side, now: now)
+    }
+
+    /// Whether a tab dragged onto a pane, or the page on screen, could go beside it: the tab one of the same
+    /// Space's other tabs that could be a pane (in a folder is fine: it leaves it), not already in that
+    /// pane's split, which has room. A blank pane (`isBlankPane`) takes the tab in its place, so needs no
+    /// room; a blank tab of its own has no page to split with.
+    public func canDrop(_ tabID: UUID, beside paneID: UUID) -> Bool {
+        guard let tab = tab(tabID), !tab.isPinned, !tab.isIncognito, paneID != tabID, canBeInSplit(paneID),
+              let pane = self.tab(paneID), pane.spaceID == tab.spaceID else { return false }
+        guard let split = shownSplit(of: paneID) else { return pane.url != nil }
+        return tab.splitID != split.id && (isBlankPane(paneID) || tabs(inSplit: split.id).count < Split.maxPanes)
+    }
+
+    /// A pane opened blank for the address field (`openTabInSplit(url: nil, ...)`), still blank.
+    public func isBlankPane(_ tabID: UUID) -> Bool {
+        tab(tabID)?.url == nil && shownSplit(of: tabID) != nil
+    }
+
+    /// Puts the tab beside the pane on `side` (`canDrop(_:beside:)`), out of any folder it was in: in the
+    /// pane's split, or a new one side by side; in a blank pane's place (`fillBlankPane`). Returns whether it did.
+    @discardableResult
+    public mutating func drop(_ tabID: UUID, beside paneID: UUID, side: SplitSide, now: Date = .now) -> Bool {
+        guard canDrop(tabID, beside: paneID) else { return false }
+        if let index = tabs.firstIndex(where: { $0.id == tabID }), tabs[index].folderID != nil {
+            tabs[index].folderID = nil
+            pruneFolders()
+        }
+        if isBlankPane(paneID) { return fillBlankPane(paneID, with: tabID, now: now) }
+        return split(paneID, with: tabID, side: side, now: now) != nil
     }
 }

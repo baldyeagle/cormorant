@@ -694,3 +694,88 @@ private extension Dictionary {
         if let session { #expect(session.kinds == nil && session.fetchToken == nil) }
     }
 }
+
+@Suite struct SplitSyncTests {
+    @Test func aSplitReachesTheOtherDeviceWithItsAxisAndPaneOrder() throws {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        var a: UUID!, b: UUID!
+        mac.change { state in
+            a = state.openTab(url: url("a")).id
+            b = state.openTab(url: url("b")).id
+            _ = state.split(a, with: b)
+            let split = state.shownSplit(of: a)!
+            state.setSplitAxis(split.id, .stacked)
+            state.setPaneFractions(split.id, [0.3, 0.7])
+        }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+
+        var state = BrowserState()
+        state.setShared(phone.shared)
+        let split = try #require(state.shownSplit(of: a))
+        #expect(split.axis == .stacked)
+        #expect(state.tabs(inSplit: split.id).map(\.id) == [a, b])
+        // Pane sizes stay on the device that set them.
+        #expect(state.paneFractions(ofSplit: split.id) == nil)
+
+        mac.change { $0.movePane(a, by: 1) }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+        state.setShared(phone.shared)
+        #expect(state.tabs(inSplit: split.id).map(\.id) == [b, a])
+        #expect(phone.shared == mac.shared)
+    }
+
+    @Test func closingAPaneOnOneDeviceUndoesTheSplitOnBothAndInTheCloud() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        var a: UUID!, b: UUID!, splitID: UUID!
+        mac.change { state in
+            a = state.openTab(url: url("a")).id
+            b = state.openTab(url: url("b")).id
+            splitID = state.split(a, with: b)?.id
+        }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+        #expect(cloud.records[.split(splitID)] != nil)
+
+        phone.change { $0.archive(tabID: a) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+
+        #expect(mac.shared.splits.isEmpty)
+        #expect(mac.shared.tabs.map(\.id) == [b])
+        #expect(mac.shared.tabs.first?.splitID == nil)
+        #expect(cloud.records[.split(splitID)] == nil)
+        #expect(phone.shared == mac.shared)
+    }
+
+    @Test func aSplitWhosePartnerHasNotArrivedListsAsATabAndIsNotSentBack() {
+        var mac = Device(), cloud = Cloud()
+        var a: UUID!, b: UUID!
+        mac.change { state in
+            a = state.openTab(url: url("a")).id
+            b = state.openTab(url: url("b")).id
+            _ = state.split(a, with: b)
+        }
+        mac.sync(with: &cloud)
+
+        // Everything but the second tab reaches the phone first.
+        var partial = Cloud()
+        for (id, record) in cloud.records where id != .tab(b) { partial.save(id, record) }
+        var phone = Device()
+        phone.sync(with: &partial)
+        #expect(phone.shared.tabs.map(\.id) == [a])
+        #expect(phone.shared.tabs.first?.splitID != nil)
+        #expect(phone.ledger.pendingChanges(local: phone.shared).isEmpty)
+        var state = BrowserState()
+        state.setShared(phone.shared)
+        #expect(state.shownSplit(of: a) == nil)
+        #expect(phone.ledger.pendingChanges(local: state.shared).isEmpty, "normalizing repairs nothing to send back")
+
+        partial.save(.tab(b), cloud.records[.tab(b)]!)
+        phone.sync(with: &partial)
+        state.setShared(phone.shared)
+        #expect(state.shownSplit(of: a) != nil)
+        #expect(phone.shared == mac.shared)
+    }
+}

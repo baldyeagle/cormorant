@@ -32,6 +32,14 @@ public final class BrowserStore {
     /// The app group was unavailable and tabs are stored in Application Support instead. Shown once.
     public private(set) var showsStorageFallbackWarning = false
     public private(set) var activeSession: TabSession?
+    /// The panes on screen, in order, while the tab in front is in a split (`BrowserState.activeSplit`):
+    /// `activeSession` is one of them, the focused one. Empty otherwise.
+    public private(set) var paneSessions: [TabSession] = []
+    /// Where a split has more panes than the platform shows: the one shown beside the focused pane,
+    /// else its neighbour is. Ignored when it isn't another pane of the split in front.
+    public var splitPartnerID: UUID? {
+        didSet { if splitPartnerID != oldValue { syncPaneSessions() } }
+    }
     public private(set) var snapshots: [UUID: PageSnapshot] = [:]
     /// Bumped to ask the browser screen to open the search panel.
     public private(set) var addressFocusRequest = 0
@@ -707,6 +715,40 @@ public final class BrowserStore {
         return tab.id
     }
 
+    /// A link from a page's menu, opened as a pane beside the opener's (Open in Split View): in its split,
+    /// or a split made with it, focused. Returns the new tab's ID, or nil if none was opened (not a web
+    /// page, or no room: `BrowserState.canAddPane`).
+    @discardableResult
+    public func openLinkInSplit(_ url: URL, from opener: TabSession, side: SplitSide = .after) -> UUID? {
+        guard isLoaded, Self.isWeb(url), canAddPane(beside: opener.tabID) else { return nil }
+        isComposingNewTab = false
+        composesIncognito = false
+        isSearchingTabs = false
+        stampActiveTab()
+        guard let tab = state.openTabInSplit(url: url, beside: opener.tabID, side: side, activate: true) else { return nil }
+        unvisitedTabIDs.insert(tab.id)
+        pendingViewSettings[tab.id] = opener.viewSettings
+        stateDidChange()
+        return tab.id
+    }
+
+    /// Adds a blank pane beside the tab (`side`; the tab in front when nil), focused, with the address
+    /// field up to say what it shows. Nil when there's no room (`BrowserState.canAddPane`).
+    @discardableResult
+    public func addPane(beside tabID: UUID? = nil, side: SplitSide = .after) -> UUID? {
+        guard isLoaded, let beside = tabID ?? state.activeTabID, canAddPane(beside: beside) else { return nil }
+        isComposingNewTab = false
+        composesIncognito = false
+        isSearchingTabs = false
+        stampActiveTab()
+        let axis = state.shownSplit(of: beside)?.axis ?? .sideBySide
+        guard let tab = state.openTabInSplit(url: nil, beside: beside, side: side, axis: axis, activate: true)
+        else { return nil }
+        stateDidChange()
+        addressFocusRequest += 1
+        return tab.id
+    }
+
     /// A link from a page's long-press menu, opened in a new Incognito tab and switched to. The page
     /// loads afresh: the menu's preview of it ran on the opener's website data. Returns false if no tab
     /// was opened.
@@ -839,6 +881,8 @@ public final class BrowserStore {
 
     public func snapshotActiveTab() {
         if let activeSession { snapshot(activeSession) }
+        // A split's card shows each of its panes on screen as it is.
+        for pane in paneSessions where pane !== activeSession && pane.webView.window != nil { snapshot(pane) }
     }
 
     @discardableResult
@@ -1020,6 +1064,10 @@ public final class BrowserStore {
     /// `window.open` / `target=_blank`: a new active tab whose web view WebKit will navigate.
     private func openChild(configuration: WKWebViewConfiguration, for action: WKNavigationAction,
                            from opener: TabSession?) -> WKWebView? {
+        // Asked for by the Mac's Open Link in Split View: read once, here, before anything can refuse
+        // the popup, so it can't carry over to a later one.
+        let askedForSplit = opener?.nextChildOpensInSplitUntil.map { $0 > .now } == true
+        opener?.nextChildOpensInSplitUntil = nil
         // In the opener's Space: the web view WebKit hands over runs on the opener's website data. An
         // archived (or gone) Space has nowhere to put it, so the popup is refused.
         let openerSpace = spaceID(of: opener)
@@ -1033,8 +1081,16 @@ public final class BrowserStore {
         // `window.open('')` has no URL yet; the opener navigates or writes into the new view.
         let requested = action.request.url.flatMap { $0.absoluteString.isEmpty ? nil : $0 }
         stampActiveTab()
-        let tab = state.openTab(url: requested ?? URL(string: "about:blank"), inSpace: openerSpace,
+        let inSplit = askedForSplit && opener.map { canAddPane(beside: $0.tabID) } == true
+        let tab: Tab
+        if inSplit, let opener, let pane = state.openTabInSplit(
+            url: requested ?? URL(string: "about:blank"), beside: opener.tabID,
+            axis: state.shownSplit(of: opener.tabID)?.axis ?? .sideBySide, activate: true) {
+            tab = pane
+        } else {
+            tab = state.openTab(url: requested ?? URL(string: "about:blank"), inSpace: openerSpace,
                                 under: listingPlace(from: opener))
+        }
         noteOpened(tab, from: opener)
         let session = makeSession(for: tab, configuration: configuration)
         // Before WebKit navigates it, so a popup from a desktop-mode tab opens in desktop mode too.
@@ -1099,6 +1155,7 @@ public final class BrowserStore {
     }
 
     private func syncActiveSession() {
+        defer { syncPaneSessions() }
         guard let tab = activeTab else {
             activeSession?.didResignActiveTab()
             activeSession = nil
@@ -1115,6 +1172,44 @@ public final class BrowserStore {
         startQueuedBackgroundLoads()
     }
 
+    /// The split in front's tabs that show, in pane order: all of them, or on a platform that shows
+    /// fewer (`BrowserPlatform.maxSplitPanes`, 2) the focused one and `splitPartnerID` or its neighbour.
+    private func panesOnScreen() -> [Tab] {
+        guard let split = state.activeSplit else { return [] }
+        let all = state.tabs(inSplit: split.id)
+        let limit = max(platform.maxSplitPanes, 2)
+        guard all.count > limit else { return all }
+        guard limit == 2 else { return Array(all.prefix(limit)) }
+        let focused = all.firstIndex { $0.id == state.activeTabID } ?? 0
+        let chosen = splitPartnerID.flatMap { id in all.firstIndex { $0.id == id } }.flatMap { $0 == focused ? nil : $0 }
+        let partner = chosen ?? (focused + 1 < all.count ? focused + 1 : focused - 1)
+        return [all[min(focused, partner)], all[max(focused, partner)]]
+    }
+
+    /// Builds the web views of the split in front's panes (`paneSessions`), the focused one being
+    /// `activeSession`, and keeps them live; a pane that's no longer on screen gets its card's snapshot.
+    private func syncPaneSessions() {
+        let panes = panesOnScreen()
+        let next: [TabSession] = panes.compactMap { tab in
+            if tab.id == activeSession?.tabID { return activeSession }
+            cancelBackgroundLoad(tab.id, unstaging: false)
+            return session(for: tab)
+        }
+        let nextIDs = Set(next.map(\.tabID))
+        guard next.map(\.tabID) != paneSessions.map(\.tabID) || next.contains(where: { $0 !== activeSession && !$0.isShownAsPane })
+        else { return }
+        for old in paneSessions where !nextIDs.contains(old.tabID) || old === activeSession {
+            if old.isShownAsPane, !nextIDs.contains(old.tabID) { snapshot(old) }
+            old.setShownAsPane(false)
+        }
+        for session in next where session !== activeSession {
+            session.setShownAsPane(true)
+            keepLive(session.tabID, inBackground: false)
+        }
+        if let activeSession, nextIDs.contains(activeSession.tabID) { keepLive(activeSession.tabID, inBackground: false) }
+        paneSessions = next
+    }
+
     /// Marks the tab's web view as recently used: first for the tab being shown; last for a background
     /// tab, which ranks behind every tab the user has looked at. Past `liveWebViewLimit` the least
     /// recent web views are released (keeping their history to rebuild from), never the tab on screen,
@@ -1124,8 +1219,9 @@ public final class BrowserStore {
         recentTabIDs.removeAll { $0 == tabID }
         if inBackground { recentTabIDs.append(tabID) } else { recentTabIDs.insert(tabID, at: 0) }
         while recentTabIDs.count > Self.liveWebViewLimit,
-              let evicted = recentTabIDs.last(where: {
-                  $0 != tabID && $0 != state.activeTabID && stagedLoads[$0] == nil
+              let evicted = recentTabIDs.last(where: { id in
+                  id != tabID && id != state.activeTabID && stagedLoads[id] == nil
+                      && !paneSessions.contains { $0.tabID == id } && !panesOnScreen().contains { $0.id == id }
               }) {
             releaseWebView(of: evicted)
         }
@@ -1172,6 +1268,11 @@ public final class BrowserStore {
                 snapshot(session)
                 session.didResignActiveTab()
                 activeSession = nil
+            }
+            if session.isShownAsPane {
+                snapshot(session)
+                session.setShownAsPane(false)
+                paneSessions.removeAll { $0 === session }
             }
             releaseWebView(of: tabID)
         }
@@ -1250,6 +1351,11 @@ public final class BrowserStore {
             self?.openLinkInIncognito(url, from: session) ?? false
         }
         session.incognitoIcon = { [weak self] in self?.settings.incognitoIcon ?? .default }
+        session.canOpenLinkInSplit = { [weak self] in self?.canAddPane(beside: tabID) ?? false }
+        session.onOpenInSplit = { [weak self, weak session] url in
+            guard let self, let session else { return false }
+            return self.openLinkInSplit(url, from: session) != nil
+        }
         session.onClose = { [weak self] in self?.close(tabID) }
         session.onDropForDownload = { [weak self] in
             self?.state.drop(tabID: tabID)
@@ -1267,7 +1373,7 @@ public final class BrowserStore {
         session.onProcessTerminated = { [weak self, weak session] in
             // Background tabs reload when they're next shown (`didBecomeActiveTab`).
             guard let self, let session else { return }
-            if session === self.activeSession {
+            if session === self.activeSession || session.isShownAsPane {
                 session.recoverFromCrash()
             } else {
                 self.finishBackgroundLoad(tabID, snapshot: false)
@@ -1287,6 +1393,7 @@ public final class BrowserStore {
             platform.unstage(session.webView)
         }
         sessions = sessions.filter { live.contains($0.key) }
+        paneSessions.removeAll { !live.contains($0.tabID) }
         // A closed tab's are kept while it can be reopened.
         let kept = live.union(state.closedTabs.map(\.tab.id))
         interactionStates = interactionStates.filter { kept.contains($0.key) }

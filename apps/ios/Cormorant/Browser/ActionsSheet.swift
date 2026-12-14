@@ -29,6 +29,8 @@ struct ActionsSheet: View {
     @State private var showDownloads = false
     /// The Move to Space sheet, stacked on this one as Settings is, for the tab on screen when it opened.
     @State private var moveRequest: MoveRequest?
+    /// Split with…'s list of tabs, for the tab on screen when it opened.
+    @State private var splitRequest: SplitPicker.Request?
 
     var body: some View {
         ScrollView {
@@ -62,6 +64,9 @@ struct ActionsSheet: View {
             // The tab on screen goes to its new Space and stays on screen: closing this sheet takes the
             // Move sheet with it.
             MoveToSpaceSheet(tabID: request.tabID, onMoved: { dismiss() })
+        }
+        .sheet(item: $splitRequest) { request in
+            SplitPicker(tabID: request.tabID, onSplit: { dismiss() })
         }
     }
 
@@ -137,6 +142,21 @@ struct ActionsSheet: View {
                 .accessibilityLabel("Move to Space")
                 .accessibilityValue("In \(space.name) now")
                 .accessibilityIdentifier("MoveToSpaceRow")
+                RowDivider()
+            }
+            if !SplitPicker.candidates(beside: session.tabID, in: store).isEmpty {
+                Button {
+                    splitRequest = SplitPicker.Request(tabID: session.tabID)
+                } label: {
+                    ActionRow(title: "Split with…", systemImage: "rectangle.split.1x2") {
+                        Image(systemName: "chevron.forward")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .buttonStyle(RowButtonStyle())
+                .accessibilityIdentifier("SplitWithRow")
                 RowDivider()
             }
             PageZoomRow(session: session)

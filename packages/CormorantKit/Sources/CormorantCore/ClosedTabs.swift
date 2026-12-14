@@ -68,6 +68,8 @@ extension BrowserState {
             // A live folder's row's tab comes back a tab of its own: the row may have one again.
             tab.liveFolderID = nil
             tab.liveFolderItemID = nil
+            // A pane comes back a tab of its own: its split may be gone, full or moved since.
+            tab.splitID = nil
             // In another Space than it was, last: its place was among the other Space's tabs.
             tabs.insert(tab, at: tab.spaceID == entry.tab.spaceID ? min(entry.index, tabs.endIndex) : tabs.endIndex)
             activate(tabID: tab.id, now: now)

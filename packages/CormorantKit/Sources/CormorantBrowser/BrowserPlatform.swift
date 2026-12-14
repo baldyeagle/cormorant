@@ -26,6 +26,13 @@ public protocol BrowserPlatform: AnyObject {
     var canStage: Bool { get }
     func stage(_ webView: WKWebView)
     func unstage(_ webView: WKWebView)
+    /// The most panes a split is made with here (`Split.maxPanes` unless less): a split from another
+    /// device can have more, which this platform shows as it can.
+    var maxSplitPanes: Int { get }
+}
+
+extension BrowserPlatform {
+    public var maxSplitPanes: Int { Split.maxPanes }
 }
 
 /// A tab's own part of the app: what its web view gets on this platform (gestures, menus, dialogs).

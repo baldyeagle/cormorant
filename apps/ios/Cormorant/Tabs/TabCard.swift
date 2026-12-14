@@ -126,6 +126,103 @@ struct TabCard: View {
     }
 }
 
+/// A split in the switcher: one card with each pane's page, top to bottom, under its tabs' icons and
+/// titles. Swipe up to close all its tabs.
+struct SplitCard: View {
+    let tabs: [CormorantCore.Tab]
+    let snapshots: [UUID: CGImage]
+    let favicons: FaviconStore
+    let isActive: Bool
+    var accent: Color = .accentColor
+    let size: CGSize
+    let labelWidth: CGFloat
+    let onOpen: () -> Void
+    let onClose: () -> Void
+
+    @State private var dragOffset: CGFloat = 0
+
+    private static let closeDistance: CGFloat = 120
+    private var titles: String { tabs.map(\.displayTitle).joined(separator: ", ") }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            label
+            card
+        }
+        .offset(y: dragOffset)
+        .opacity(size.height > 0 ? 1 - min(1, -dragOffset / size.height) * 0.7 : 1)
+        .contentShape(.rect)
+        .onTapGesture(perform: onOpen)
+        .gesture(SwipeUpGesture(onChanged: { dragOffset = min(0, $0) }, onEnded: swipeEnded))
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Split View: \(titles)")
+        .accessibilityAddTraits(isActive ? [.isButton, .isSelected] : .isButton)
+        .accessibilityHint("Opens this split")
+        .accessibilityAction { onOpen() }
+        .accessibilityAction(named: "Close", onClose)
+        .accessibilityIdentifier("SplitCard")
+    }
+
+    private var label: some View {
+        HStack(spacing: 6) {
+            HStack(spacing: -4) {
+                ForEach(tabs.prefix(2)) { tab in
+                    FaviconView(favicons: favicons, url: tab.url, host: tab.url?.displayHost ?? "")
+                }
+            }
+            Text(tabs.map(\.displayTitle).joined(separator: " · "))
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1)
+        }
+        .frame(width: labelWidth, alignment: .leading)
+        .padding(.leading, 2)
+    }
+
+    private var card: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Button("Close", systemImage: "xmark.circle.fill", action: onClose)
+                    .labelStyle(.iconOnly)
+                    .foregroundStyle(.secondary)
+                    .imageScale(.large)
+                    .buttonStyle(.borderless)
+                Label("Split View", systemImage: "rectangle.split.1x2")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            VStack(spacing: 2) {
+                ForEach(tabs) { tab in
+                    TabPreview(snapshot: snapshots[tab.id], host: tab.url?.displayHost ?? "", width: size.width)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .clipped()
+                }
+            }
+            .background(Color(.separator))
+        }
+        .frame(width: size.width, height: size.height)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(.rect(cornerRadius: 22, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(isActive ? accent : .clear, lineWidth: 3)
+        }
+        .shadow(color: .black.opacity(0.18), radius: 14, y: 6)
+    }
+
+    private func swipeEnded(translation: CGFloat, velocity: CGFloat) {
+        let flung = translation + velocity * 0.5 < -Self.closeDistance * 3
+        if translation < -Self.closeDistance || (translation < 0 && flung) {
+            onClose()
+        } else {
+            withAnimation(.snappy(duration: 0.3)) { dragOffset = 0 }
+        }
+    }
+}
+
 /// A tab's page as the card shows it: the snapshot pinned to the top at `width`, or the host on its
 /// tint. Also what grows to fill the screen when a card opens.
 struct TabPreview: View {

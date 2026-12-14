@@ -180,6 +180,8 @@ struct PinnedRow: View {
                     switch item {
                     case .tab(let tab): tile(tab)
                     case .folder(let folder, let tabs): folderTile(folder, tabs: tabs)
+                    // Pinned tabs are in no split.
+                    case .split: EmptyView()
                     }
                 }
                 ForEach(liveFolders) { liveFolderTile($0) }
@@ -332,6 +334,8 @@ struct PinGrid: View {
                 switch item {
                 case .tab(let tab): pin(tab)
                 case .folder(let folder, let tabs): folderTile(folder, tabs: tabs)
+                // Pinned tabs are in no split.
+                case .split: EmptyView()
                 }
             }
             ForEach(liveFolderItems) { liveFolderTile($0) }

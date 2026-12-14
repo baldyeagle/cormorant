@@ -29,6 +29,8 @@ final class IOSBrowserPlatform: BrowserPlatform {
     }
 
     var canAddPasses: Bool { PKAddPassesViewController.canAddPasses() }
+    /// Two at a time fit the phone: stacked, or side by side held sideways.
+    var maxSplitPanes: Int { 2 }
 
     func announce(_ message: String) {
         let announcement = NSAttributedString(string: message, attributes: [.accessibilitySpeechQueueAnnouncement: true])

@@ -11,7 +11,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
     /// 6: folders (`folders`, `Tab.folderID`, `ArchivedTab.folder`) and the pinned list (`Tab.pinPlace`).
     /// 7: live folders (`liveFolders`) and settings at levels (`everywhereSettings`, `Space.settings`,
     ///    `Profile.settings`).
-    public static let currentSchemaVersion = 7
+    /// 8: splits (`splits`, `Tab.splitID`) and their pane sizes on this device (`paneFractions`).
+    public static let currentSchemaVersion = 8
 
     /// Schema version this value was decoded from (or `currentSchemaVersion` for new values), for
     /// migrations. Encoding always writes `currentSchemaVersion`.
@@ -28,6 +29,11 @@ public struct BrowserState: Codable, Sendable, Equatable {
     public internal(set) var folders: [Folder]
     /// Change through the live folder methods (`addLiveFolder`, ...); see `LiveFolders.swift`.
     public internal(set) var liveFolders: [LiveFolder]
+    /// Change through the split methods (`split(_:with:)`, `separate`, ...); see `Splits.swift`.
+    public internal(set) var splits: [Split]
+    /// Each split's panes' shares on this device, in pane order (`paneFractions(ofSplit:)`). Saved, not
+    /// shared by sync.
+    public internal(set) var paneFractions: [UUID: [Double]]
     /// Settings set for everywhere (see `SettingLevels.swift`). Synced.
     public var everywhereSettings: SettingValues
     public internal(set) var archived: [ArchivedTab]
@@ -76,7 +82,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
     /// Missing Home or default profile are added (see `normalize()`). `recentTabs` starts from the tabs
     /// given that were viewed (`seededRecentTabs`).
     public init(spaces: [Space] = [.default], profiles: [Profile] = [.default], tabs: [Tab] = [],
-                folders: [Folder] = [], liveFolders: [LiveFolder] = [], everywhereSettings: SettingValues = [:],
+                folders: [Folder] = [], liveFolders: [LiveFolder] = [], splits: [Split] = [],
+                paneFractions: [UUID: [Double]] = [:], everywhereSettings: SettingValues = [:],
                 archived: [ArchivedTab] = [], activeSpaceID: UUID = Space.defaultID,
                 activeTabID: UUID? = nil, profilesToErase: [UUID] = []) {
         self.schemaVersion = Self.currentSchemaVersion
@@ -85,6 +92,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
         self.tabs = tabs
         self.folders = folders
         self.liveFolders = liveFolders
+        self.splits = splits
+        self.paneFractions = paneFractions
         self.everywhereSettings = everywhereSettings
         self.archived = archived
         self.activeSpaceID = activeSpaceID
@@ -98,7 +107,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, spaces, profiles, tabs, folders, liveFolders, everywhereSettings, archived, activeSpaceID
+        case schemaVersion, spaces, profiles, tabs, folders, liveFolders, splits, paneFractions, everywhereSettings, archived
+        case activeSpaceID
         case activeTabID, recentTabs, closedTabs, profilesToErase
     }
 
@@ -115,6 +125,9 @@ public struct BrowserState: Codable, Sendable, Equatable {
         // Each live folder and setting read on its own: one this build can't read costs only itself.
         liveFolders = ((try? container.decodeIfPresent([Lenient<LiveFolder>].self, forKey: .liveFolders)) ?? [])
             .compactMap(\.value)
+        // As folders: a split this build can't read costs the splits, not the file.
+        splits = (try? container.decodeIfPresent([Split].self, forKey: .splits)) ?? []
+        paneFractions = (try? container.decodeIfPresent([UUID: [Double]].self, forKey: .paneFractions)) ?? [:]
         everywhereSettings = ((try? container.decodeIfPresent([String: Lenient<SettingValue>].self,
                                                                forKey: .everywhereSettings)) ?? [:])
             .compactMapValues(\.value)
@@ -145,6 +158,8 @@ public struct BrowserState: Codable, Sendable, Equatable {
         try container.encode(state.tabs, forKey: .tabs)
         if !state.folders.isEmpty { try container.encode(state.folders, forKey: .folders) }
         if !state.liveFolders.isEmpty { try container.encode(state.liveFolders, forKey: .liveFolders) }
+        if !state.splits.isEmpty { try container.encode(state.splits, forKey: .splits) }
+        if !state.paneFractions.isEmpty { try container.encode(state.paneFractions, forKey: .paneFractions) }
         if !state.everywhereSettings.isEmpty { try container.encode(state.everywhereSettings, forKey: .everywhereSettings) }
         try container.encode(state.archived, forKey: .archived)
         try container.encode(state.activeSpaceID, forKey: .activeSpaceID)
@@ -330,7 +345,7 @@ public struct ArchivePolicy: Sendable, Hashable, Codable {
     }
 
     /// Tabs idle at least `interval`, excluding `activeTabID`, any tab whose `kind` keeps it open and
-    /// any in a folder (a folder archives whole: `BrowserState.tabsDue(inSpace:policy:now:)`).
+    /// any in a folder or split (each archives whole: `BrowserState.tabsDue(inSpace:policy:now:)`).
     ///
     /// Blank (URL-less) tabs are returned too, so the archiver drops them.
     public func tabsDue(in tabs: [Tab], activeTabID: UUID?, now: Date = .now) -> [Tab] {
@@ -338,6 +353,7 @@ public struct ArchivePolicy: Sendable, Hashable, Codable {
         return tabs.filter { tab in
             tab.kind == .today
                 && tab.folderID == nil
+                && tab.splitID == nil
                 && tab.id != activeTabID
                 && now.timeIntervalSince(tab.lastViewedAt) >= interval
         }
@@ -373,9 +389,13 @@ extension BrowserState {
     }
 
     /// Just before `openerID` in `tabs`, so it's listed right under it, if that's a listed tab of its
-    /// Space; otherwise last, listed first.
+    /// Space; otherwise last, listed first. Under a split's tab it goes under the whole split, which
+    /// keeps the split's tabs together.
     mutating func insert(_ tab: Tab, under openerID: UUID?) {
-        if let openerID, let index = tabs.firstIndex(where: { $0.id == openerID && $0.spaceID == tab.spaceID && !$0.isPinned }) {
+        if let openerID, var index = tabs.firstIndex(where: { $0.id == openerID && $0.spaceID == tab.spaceID && !$0.isPinned }) {
+            if let splitID = tabs[index].splitID, let first = tabs.firstIndex(where: { $0.splitID == splitID }) {
+                index = first
+            }
             tabs.insert(tab, at: index)
         } else {
             tabs.append(tab)
@@ -384,8 +404,10 @@ extension BrowserState {
 
     /// The tab closing (or archiving, or moving away) this one makes active if it's active:
     /// `tabToShow(inSpace:excluding:)` in its Space. Nil for an unknown tab or when there's none.
+    /// A pane of a split that shows hands focus to its neighbour (`neighbouringPane`).
     public func tabAfterArchiving(_ tabID: UUID) -> UUID? {
         guard let tab = tab(tabID) else { return nil }
+        if let neighbour = neighbouringPane(of: tabID) { return neighbour }
         return tabToShow(inSpace: tab.spaceID, excluding: tabID)
     }
 
@@ -471,6 +493,10 @@ extension BrowserState {
         if activeTabID == tabID { activeTabID = tabAfterArchiving(tabID) }
         let tab = tabs.remove(at: index)
         if tab.folderID != nil { pruneFolders() }
+        if let splitID = tab.splitID {
+            paneFractions[splitID] = nil
+            dissolveIfLone(splitID)
+        }
         if tab.isIncognito {
             leaveIncognitoIfEmpty()
         } else if let entry = ArchivedTab(archiving: tab, at: now) {
@@ -484,12 +510,17 @@ extension BrowserState {
     public mutating func drop(tabID: UUID) {
         guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         if activeTabID == tabID { activeTabID = tabAfterArchiving(tabID) }
-        tabs.remove(at: index)
+        let tab = tabs.remove(at: index)
         pruneFolders()
+        if let splitID = tab.splitID {
+            paneFractions[splitID] = nil
+            dissolveIfLone(splitID)
+        }
     }
 
     /// Archives every tab its Space's `archivePolicy` says is due, and every folder whose tabs all are
-    /// (whole, so it comes back whole). Archived Spaces keep their tabs.
+    /// (whole, so it comes back whole), and every split whose tabs all are (each as a tab of its own).
+    /// Archived Spaces keep their tabs.
     @discardableResult
     public mutating func runArchive(now: Date = .now) -> [ArchivedTab] {
         let spaces = switchableSpaces
@@ -497,13 +528,19 @@ extension BrowserState {
             space.archivePolicy.tabsDue(in: tabs.filter { $0.spaceID == space.id }, activeTabID: activeTabID, now: now)
         }
         let dueFolders = spaces.flatMap { foldersDue(inSpace: $0.id, policy: $0.archivePolicy, now: now) }
-        guard !due.isEmpty || !dueFolders.isEmpty else { return [] }
+        let dueSplits = spaces.flatMap { splitsDue(inSpace: $0.id, policy: $0.archivePolicy, now: now) }
+        guard !due.isEmpty || !dueFolders.isEmpty || !dueSplits.isEmpty else { return [] }
         var ids = Set(due.map(\.id))
         for tab in due { archive(tabID: tab.id, now: now) }
         for folder in dueFolders {
             let members = tabs(inFolder: folder.id).map(\.id)
             ids.formUnion(members)
             archiveTogether(members, folder: folder, now: now)
+        }
+        for split in dueSplits {
+            let members = tabs(inSplit: split.id).map(\.id)
+            ids.formUnion(members)
+            for tabID in members { archive(tabID: tabID, now: now) }
         }
         return archived.filter { ids.contains($0.id) }
     }
@@ -551,8 +588,10 @@ extension BrowserState {
 
     /// Drops every URL-less tab, clearing the active tab if it was one.
     public mutating func removeBlankTabs() {
+        let splitsLeft = Set(tabs.filter { $0.url == nil }.compactMap(\.splitID))
         tabs.removeAll { $0.url == nil }
         pruneFolders()
+        for splitID in splitsLeft { dissolveIfLone(splitID) }
         if let activeTabID, !tabs.contains(where: { $0.id == activeTabID }) { self.activeTabID = nil }
     }
 

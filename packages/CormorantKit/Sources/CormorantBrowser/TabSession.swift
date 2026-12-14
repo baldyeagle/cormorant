@@ -87,6 +87,13 @@ public final class TabSession {
     /// A link from the long-press menu, to open in a new Incognito tab, switched to. Returns false if
     /// no tab opened.
     @ObservationIgnored public internal(set) var onOpenInIncognito: ((URL) -> Bool)?
+    /// Opens a link as a pane beside this tab, focused (`BrowserStore.openLinkInSplit`). False if it couldn't.
+    @ObservationIgnored public internal(set) var onOpenInSplit: ((URL) -> Bool)?
+    /// Whether a link from this tab could open as a pane beside it (`BrowserStore.canAddPane(beside:)`).
+    @ObservationIgnored public internal(set) var canOpenLinkInSplit: (() -> Bool)?
+    /// Until then, the next window the page asks WebKit for (its link menu's new-window item, chosen as
+    /// Open Link in Split View) opens as a pane beside this tab rather than a tab of its own.
+    @ObservationIgnored public var nextChildOpensInSplitUntil: Date?
     /// The sunglasses picked for Incognito, for the long-press menu's Open in Incognito.
     @ObservationIgnored public internal(set) var incognitoIcon: (() -> IncognitoIcon)?
     /// The page called `window.close()`.
@@ -101,6 +108,8 @@ public final class TabSession {
     /// This tab is the one on screen. Off screen (including loading on the background stage), a page
     /// can't put up dialogs.
     @ObservationIgnored private(set) var isActiveTab = false
+    /// On screen as a pane of the split in front without being its focused one (`BrowserStore.paneSessions`).
+    @ObservationIgnored private(set) var isShownAsPane = false
     /// Media is held while the tab loads unseen in the background; released when it's first shown.
     @ObservationIgnored private var isMediaSuspendedUntilShown = false
 
@@ -253,7 +262,11 @@ public final class TabSession {
         } else {
             (configuration, contentController) = Self.makeConfiguration(profileID: profileID, platform: platform)
         }
+        #if os(macOS)
+        let webView = PageWebView(frame: .zero, configuration: configuration)
+        #else
         let webView = WKWebView(frame: .zero, configuration: configuration)
+        #endif
         self.init(tabID: tabID, blocking: blocking, webView: webView, contentController: contentController, chrome: chrome)
     }
 
@@ -477,6 +490,8 @@ public final class TabSession {
         onPageLoaded = nil
         onCreateWebView = nil
         onOpenInNewTab = nil
+        onOpenInSplit = nil
+        canOpenLinkInSplit = nil
         spacesToOpenLinksIn = nil
         onOpenInSpace = nil
         onClose = nil
@@ -487,9 +502,22 @@ public final class TabSession {
 
     /// For a tab loading in the background: nothing plays (or is heard) until it's shown.
     func suspendMediaUntilShown() {
-        guard !isActiveTab, !isMediaSuspendedUntilShown else { return }
+        guard !isActiveTab, !isShownAsPane, !isMediaSuspendedUntilShown else { return }
         isMediaSuspendedUntilShown = true
         webView.setAllMediaPlaybackSuspended(true)
+    }
+
+    /// Call when it shows as a pane of the split in front (true) without being its focused one, or stops
+    /// (false). Its page plays and can put up dialogs, as the tab in front's does.
+    func setShownAsPane(_ shown: Bool) {
+        guard shown != isShownAsPane else { return }
+        isShownAsPane = shown
+        guard shown else { return }
+        if isMediaSuspendedUntilShown {
+            isMediaSuspendedUntilShown = false
+            webView.setAllMediaPlaybackSuspended(false)
+        }
+        if needsReload { recoverFromCrash() }
     }
 
     /// Call when another tab takes the screen.
@@ -614,6 +642,7 @@ public final class TabSession {
     func createWebView(configuration: WKWebViewConfiguration, for action: WKNavigationAction) -> WKWebView? {
         if let url = action.request.url, let scheme = url.scheme?.lowercased(), !scheme.isEmpty,
            !Self.webSchemes.contains(scheme) {
+            nextChildOpensInSplitUntil = nil
             if !Self.refusedSchemes.contains(scheme) { handleExternal(url, action: action) }
             return nil
         }
@@ -738,7 +767,7 @@ public final class TabSession {
     /// is in the window, but its dialogs mustn't appear). Returns false if it wasn't put up.
     @discardableResult
     public func present(_ dialog: PageDialog) -> Bool {
-        isActiveTab && chrome.present(dialog)
+        (isActiveTab || isShownAsPane) && chrome.present(dialog)
     }
 
     private static func appName(for url: URL) -> String {

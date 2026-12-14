@@ -102,6 +102,9 @@ protocol DevBridgePageArea: NSView {
     /// The rounded view holding it, which the back/forward swipe moves.
     var pageView: NSView { get }
     var isSwiping: Bool { get }
+    /// A sidebar tab dragged to the window point over the page: shows where it'd go (`perform` false)
+    /// or drops it there. Returns whether it can go, or went.
+    func probePageDrop(_ tabID: UUID, at windowPoint: NSPoint, perform: Bool) -> Bool
 }
 
 struct DevBridgeFailure: Error, CustomStringConvertible {

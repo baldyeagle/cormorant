@@ -140,8 +140,6 @@ public final class BrowserStore {
     /// The tab last opened from a page, listed under it: the next one from that page goes under this
     /// one, so they stay in the order they were opened. Until another tab is chosen.
     @ObservationIgnored private var lastOpenedFrom: (opener: UUID, tab: UUID)?
-    /// Tabs closed this run, the last closed last: what `reopenClosedTab()` brings back first.
-    @ObservationIgnored private var closedTabIDs: [UUID] = []
     @ObservationIgnored let platform: any BrowserPlatform
     /// Links from other apps waiting for the tabs to load, each with the Space it was sent to, if any.
     @ObservationIgnored private var pendingURLs: [(url: URL, spaceID: UUID?)] = []
@@ -262,7 +260,9 @@ public final class BrowserStore {
         do {
             state = try await stateStore.load()
             lastSavedState = state
-            savedHistories = await historyStore.load(keeping: Set(state.tabs.map(\.id)))
+            // Closed tabs too old to reopen go, with their back/forward histories.
+            state.pruneClosedTabs(now: .now)
+            savedHistories = await historyStore.load(keeping: historyTabIDs)
             interactionStates = savedHistories
         } catch BrowserStateStoreError.unreadable(let quarantinedTo, let underlying) {
             Logger.app.fault("Saved tabs unreadable (\(underlying, privacy: .public)); moved to \(quarantinedTo?.path ?? "nowhere", privacy: .public). Saving is off until Start Fresh.")
@@ -326,6 +326,8 @@ public final class BrowserStore {
         // With sync on, idle tabs archive once the other devices' news is in (`syncThenArchive`): a
         // tab used on the Mac all day looks idle here until then, and archiving it would close it there.
         if sync?.isOn != true { state.runArchive() }
+        // Closed tabs too old to reopen go, with their back/forward histories.
+        state.pruneClosedTabs(now: .now)
         openInboxAndPending()
         // Only a tab you had open (`tabToShow`): not one opened in the background, nor a pin closed as
         // the Space's last tab, which stays closed with the search panel up.
@@ -498,20 +500,53 @@ public final class BrowserStore {
     /// active tab); Incognito's last ends Incognito, back in the Space before it. A pinned tab stays
     /// pinned: it goes back to its pinned page, its web view let go (`BrowserState.close(tabID:)`).
     public func close(_ tabID: UUID) {
-        if let tab = state.tab(tabID), !tab.isPinned, !tab.isIncognito, tab.url != nil { closedTabIDs.append(tabID) }
+        keepHistory(ofClosing: tabID)
         state.close(tabID: tabID)
         stateDidChange()
+        // In the background a save writes only the state: its history now, so Reopen has it after a kill.
+        if !sceneIsActive { saveHistories(onlyNavigated: true) }
     }
 
-    /// Brings back the tab closed last this run that's still archived, or else the tab archived last,
-    /// on its page (not its back/forward history).
+    /// A tab Reopen Closed Tab can bring back keeps its back/forward history (and zoom and desktop
+    /// mode) when its web view goes, under its ID, saved as an open tab's is, so it comes back with it.
+    private func keepHistory(ofClosing tabID: UUID) {
+        guard let tab = state.tab(tabID), !tab.isPinned, !tab.isIncognito, let url = tab.url, !url.isFileURL else { return }
+        // Back, it's covered by the wash until it draws: no snapshot of it is kept.
+        builtTabIDs.remove(tabID)
+        guard let session = sessions[tabID] else { return }
+        let history = session.isRestoringHistory ? session.pendingHistory
+            : session.webView.backForwardList.currentItem != nil ? session.webView.interactionState : nil
+        if let history {
+            interactionStates[tabID] = history
+            navigatedTabIDs.insert(tabID)
+        }
+        pendingViewSettings[tabID] = session.viewSettings
+    }
+
+    /// Whether `reopenClosedTab()` has a tab to bring back.
+    public var canReopenClosedTab: Bool { isLoaded && state.canReopenClosedTab() }
+
+    /// Brings back the tab closed last on this device, as it was, with its back/forward history
+    /// (`BrowserState.reopenClosedTab(now:)`). Never a pin, and never a tab closed on another device.
     public func reopenClosedTab() {
         guard isLoaded else { return }
-        while let tabID = closedTabIDs.popLast() {
-            // An archived tab keeps its tab's ID.
-            if state.archived.contains(where: { $0.id == tabID }) { return restore(tabID) }
+        let composing = isComposingNewTab
+        isComposingNewTab = false
+        stampActiveTab()
+        let closed = state.closedTabs
+        guard let reopened = state.reopenClosedTabEntry() else {
+            isComposingNewTab = composing
+            // None could be: they're gone from the list, their histories with them.
+            if state.closedTabs != closed { stateDidChange() }
+            return
         }
-        if let newest = state.archived.max(by: { $0.archivedAt < $1.archivedAt }) { restore(newest.id) }
+        // Back in a Space on another profile (its own was deleted or archived): its back/forward
+        // history was made in the other profile's website data, so it comes back on its page alone,
+        // its saved history gone too.
+        if state.profile(forSpace: reopened.tab.spaceID).id != reopened.profileID {
+            loadFromState([reopened.tab.id])
+        }
+        stateDidChange()
     }
 
     /// The tab's web view, if it has one now. Never builds one.
@@ -537,17 +572,26 @@ public final class BrowserStore {
 
     public func deleteArchived(_ archivedID: UUID) {
         state.deleteArchived(archivedID)
+        // A tab closed here goes from Reopen Closed Tab with it, and its back/forward history.
+        pruneSessions()
         scheduleSave()
+        saveHistories(onlyNavigated: true)
     }
 
     public func clearArchive() {
         state.clearArchive()
+        pruneSessions()
         scheduleSave()
+        saveHistories(onlyNavigated: true)
         forgetFavicons()
     }
 
     /// Forgets pages visited since `date`, or all of them.
     public func clearHistory(since date: Date?) {
+        // Tabs closed since, whose back/forward histories hold those pages, can't be reopened.
+        state.forgetClosedTabs(since: date)
+        stateDidChange()
+        saveHistories(onlyNavigated: true)
         writeBrowsingHistory { history in
             if let date { await history.removePages(visitedSince: date) } else { await history.removeAll() }
         }
@@ -1243,8 +1287,10 @@ public final class BrowserStore {
             platform.unstage(session.webView)
         }
         sessions = sessions.filter { live.contains($0.key) }
-        interactionStates = interactionStates.filter { live.contains($0.key) }
-        pendingViewSettings = pendingViewSettings.filter { live.contains($0.key) }
+        // A closed tab's are kept while it can be reopened.
+        let kept = live.union(state.closedTabs.map(\.tab.id))
+        interactionStates = interactionStates.filter { kept.contains($0.key) }
+        pendingViewSettings = pendingViewSettings.filter { kept.contains($0.key) }
         recentTabIDs.removeAll { !live.contains($0) }
         unvisitedTabIDs.formIntersection(live)
         if snapshots.keys.contains(where: { !live.contains($0) }) {
@@ -1455,7 +1501,7 @@ public final class BrowserStore {
                 current[tabID] = history
             }
         }
-        let live = Set(state.tabs.map(\.id)).subtracting(incognito)
+        let live = historyTabIDs
         let changed = current.filter { live.contains($0.key) && savedHistories[$0.key] != $0.value }
         let closed = savedHistories.keys.filter { !live.contains($0) }
         guard !changed.isEmpty || !closed.isEmpty else {
@@ -1495,7 +1541,7 @@ public final class BrowserStore {
             savedHistories[tabID] = nil
         }
         guard canSave else { return }
-        let live = Set(state.tabs.map(\.id)).subtracting(tabIDs)
+        let live = historyTabIDs.subtracting(tabIDs)
         let previous = historySaveChain
         writesInFlight += 1
         let save = Task { [historyStore] in
@@ -1509,6 +1555,12 @@ public final class BrowserStore {
     /// For BrowserStore+Sync.swift, which can't set `state`: replaces the shared part.
     func setSharedState(_ shared: BrowserState.Shared) {
         state.setShared(shared)
+    }
+
+    /// The tabs whose back/forward history is kept: those open, but for Incognito's, and those
+    /// Reopen Closed Tab can bring back.
+    private var historyTabIDs: Set<UUID> {
+        Set(state.tabs.lazy.filter { !$0.isIncognito }.map(\.id)).union(state.closedTabs.map(\.tab.id))
     }
 
     /// Whether the tab has a web view, or a history to build one from.

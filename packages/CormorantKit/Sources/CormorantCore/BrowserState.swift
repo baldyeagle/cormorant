@@ -62,6 +62,11 @@ public struct BrowserState: Codable, Sendable, Equatable {
     /// (`seededRecentTabs`).
     public internal(set) var recentTabs: [ShownTab]
     static let recentTabLimit = 200
+    /// Tabs closed on this device that Reopen Closed Tab can bring back, the last closed last
+    /// (`reopenClosedTab(now:)`): ordinary tabs only, never a pin or an Incognito tab. Saved, not shared
+    /// by sync: a tab closed on another device isn't reopened here. At most `closedTabLimit`, none
+    /// older than `closedTabLifetime`.
+    public internal(set) var closedTabs: [ClosedTab]
     /// Profiles `deleteProfile` removed whose website data store and history the app hasn't erased yet
     /// (a store can't be removed while a web view still uses it), oldest first. Saved with the state, so
     /// erasing is only ever decided by a state that loaded and shows the profile deleted. Never holds
@@ -85,6 +90,7 @@ public struct BrowserState: Codable, Sendable, Equatable {
         self.activeSpaceID = activeSpaceID
         self.activeTabID = activeTabID
         self.recentTabs = []
+        self.closedTabs = []
         self.profilesToErase = profilesToErase
         recentTabs = seededRecentTabs
         normalize()
@@ -93,7 +99,7 @@ public struct BrowserState: Codable, Sendable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case schemaVersion, spaces, profiles, tabs, folders, liveFolders, everywhereSettings, archived, activeSpaceID
-        case activeTabID, recentTabs, profilesToErase
+        case activeTabID, recentTabs, closedTabs, profilesToErase
     }
 
     /// Missing fields take defaults (files from before `schemaVersion` existed are version 1), then
@@ -117,6 +123,7 @@ public struct BrowserState: Codable, Sendable, Equatable {
         activeTabID = try container.decodeIfPresent(UUID.self, forKey: .activeTabID)
         let recent = try? container.decodeIfPresent([ShownTab].self, forKey: .recentTabs)
         recentTabs = recent ?? []
+        closedTabs = (try? container.decodeIfPresent([ClosedTab].self, forKey: .closedTabs)) ?? []
         profilesToErase = try container.decodeIfPresent([UUID].self, forKey: .profilesToErase) ?? []
         // Never written (`encode` saves `persisted`), and never read back.
         tabs.removeAll(where: \.isIncognito)
@@ -144,6 +151,7 @@ public struct BrowserState: Codable, Sendable, Equatable {
         try container.encodeIfPresent(state.activeTabID, forKey: .activeTabID)
         // Even empty: a file without it is seeded (`seededRecentTabs`).
         try container.encode(state.recentTabs, forKey: .recentTabs)
+        if !state.closedTabs.isEmpty { try container.encode(state.closedTabs, forKey: .closedTabs) }
         if !state.profilesToErase.isEmpty { try container.encode(state.profilesToErase, forKey: .profilesToErase) }
     }
 
@@ -511,6 +519,8 @@ extension BrowserState {
         guard let index = archived.firstIndex(where: { $0.id == archivedID }) else { return nil }
         if archived[index].folder != nil { return restoreFolder(of: archived[index], now: now) }
         let entry = archived.remove(at: index)
+        // Back as a new tab: Reopen Closed Tab has nothing left to bring back.
+        closedTabs.removeAll { $0.tab.id == archivedID }
         let spaceID = entry.spaceID != Space.incognitoID && space(entry.spaceID)?.isArchived == false
             ? entry.spaceID : spaceOutsideIncognito
         let tab = Tab(spaceID: spaceID, url: entry.url, title: entry.title, kind: .today, createdAt: now)
@@ -570,11 +580,18 @@ extension BrowserState {
                 .prefix(overflow)
         )
         archived = archived.indices.filter { !dropped.contains($0) }.map { archived[$0] }
+        pruneClosedTabs(now: nil)
     }
 
-    public mutating func deleteArchived(_ archivedID: UUID) { archived.removeAll { $0.id == archivedID } }
+    public mutating func deleteArchived(_ archivedID: UUID) {
+        archived.removeAll { $0.id == archivedID }
+        closedTabs.removeAll { $0.tab.id == archivedID }
+    }
 
-    public mutating func clearArchive() { archived.removeAll() }
+    public mutating func clearArchive() {
+        archived.removeAll()
+        closedTabs.removeAll()
+    }
 }
 
 public enum AppGroup {

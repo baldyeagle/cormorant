@@ -31,7 +31,7 @@ struct LiveFolderSection: View {
 
     var body: some View {
         VStack(spacing: 2) {
-            LiveFolderHeader(folder: folder, store: context.store, isOpen: $isOpen)
+            LiveFolderHeader(folder: folder, store: context.store, isOpen: $isOpen, holdsShown: holdsShown)
                 .sidebarDrag(.liveFolder(folder.id))
             if isOpen {
                 LiveFolderContents(folder: folder, context: context)
@@ -48,6 +48,12 @@ struct LiveFolderSection: View {
 
     private var isOnScreen: Bool { isOpen && isActivePage && sidebarIsOnScreen }
 
+    /// Closed on the tab on screen, drawn as one of its rows (not listed), the folder shows that it holds it.
+    private var holdsShown: Bool {
+        guard !isOpen, let shown = context.shownTabID else { return false }
+        return context.store.state.tab(shown)?.liveFolderID == folder.id && liveFolders.tabsShownAsRows.contains(shown)
+    }
+
     private func updateOnScreen() {
         guard isOnScreen != countsAsOnScreen else { return }
         countsAsOnScreen = isOnScreen
@@ -61,6 +67,7 @@ private struct LiveFolderHeader: View {
     let folder: LiveFolder
     let store: BrowserStore
     @Binding var isOpen: Bool
+    let holdsShown: Bool
     @State private var hovering = false
     @Environment(\.openWindow) private var openWindow
     @Environment(LiveFolders.self) private var liveFolders
@@ -92,7 +99,7 @@ private struct LiveFolderHeader: View {
                     .accessibilityLabel(LiveFolderWording.updated(status.lastSuccessAt, now: timeline.date))
                 }
             }
-            .rowStyle(isActive: false, hovering: hovering)
+            .rowStyle(isActive: holdsShown, hovering: hovering)
             .onHover { hovering = $0 }
             .onTapGesture { withAnimation(.snappy(duration: 0.22)) { isOpen.toggle() } }
             .accessibilityElement(children: .combine)

@@ -1,4 +1,5 @@
 import CormorantBrowser
+import CormorantCore
 import SwiftUI
 import WebKit
 
@@ -80,7 +81,8 @@ struct WebViewContainer: UIViewRepresentable {
         private var swipe: BackSwipe?
         /// A committed swipe whose snapshot is still fading off the destination.
         private var fading: BackSwipe?
-        /// Tapped as a swipe that will close the tab starts, after Arc. Heavy: medium was too faint on a device.
+        /// Tapped as the X of a swipe that closes the tab goes solid: letting go now closes it. Heavy: medium
+        /// was too faint on a device.
         private lazy var closeHaptic = UIImpactFeedbackGenerator(style: .heavy, view: self)
 
         override init(frame: CGRect) {
@@ -217,13 +219,17 @@ struct WebViewContainer: UIViewRepresentable {
             switch pan.state {
             case .began:
                 guard let webView, let backSwipeClose else { return }
-                // Only a swipe that would close the tab gets this; WebKit's own back swipe gets none.
-                closeHaptic.impactOccurred()
                 clearFading()
                 swipe = BackSwipe(webView: webView, in: self, snapshot: backSwipeClose.destinationSnapshot(),
                                   close: backSwipeClose.close)
+                swipe?.track(pan.translation(in: self).x, fingerY: pan.location(in: self).y)
             case .changed:
-                swipe?.track(pan.translation(in: self).x)
+                // As the X goes solid: letting go now closes the tab. Only this swipe gets it; WebKit's own
+                // back swipe gets none.
+                closeHaptic.prepare()
+                if swipe?.track(pan.translation(in: self).x, fingerY: pan.location(in: self).y) == true {
+                    closeHaptic.impactOccurred()
+                }
             case .ended, .cancelled, .failed:
                 guard let swipe, !swipe.isCommitted else { return }
                 let velocity = pan.velocity(in: self).x
@@ -231,7 +237,7 @@ struct WebViewContainer: UIViewRepresentable {
                 // A flick counts, but not a twitch at the edge.
                 let flicked = velocity > 700 && progress > 0.1
                 // Not if the page added history mid-swipe (`pushState`): the tab can go back now.
-                let commits = pan.state == .ended && (progress > 0.35 && velocity > -200 || flicked)
+                let commits = pan.state == .ended && (progress >= BackSwipe.commit && velocity > -200 || flicked)
                     && webView?.canGoBack == false
                 if commits {
                     // The swipe is passed along: a tab switch mid-animation clears `self.swipe`, and the
@@ -273,13 +279,24 @@ struct WebViewContainer: UIViewRepresentable {
 }
 
 /// One back-swipe-to-close, after Arc: the page lifts into a slightly smaller rounded card that
-/// follows the finger, over the destination tab's snapshot. With Reduce Motion the page stays put
-/// and fades instead.
+/// follows the finger, over the destination tab's snapshot, with a circle beside it above the thumb
+/// (`SwipeMark`): an X from the start that goes solid once letting go closes the tab. With Reduce
+/// Motion the page stays put and fades instead, and the circle fades in and out near the left edge.
 @MainActor
 private final class BackSwipe {
     let close: () -> Void
     private(set) var isCommitted = false
     private let webView: WKWebView
+    private let mark = SwipeMarkView(size: BackSwipe.markSize)
+    /// Over the page, where the page rests, clipped to it: the circle's. Over, not in the underlay, so
+    /// it shows through no page (Reduce Motion fades the page in place).
+    private let markArea = UIView()
+    /// Where the circle is up and down, in `markArea`: above the finger.
+    private var markY: CGFloat = 0
+    private var armed = false
+    /// The haptic waits for the swipe to drop back a little under the commit point before it taps
+    /// again, so a finger resting there doesn't drum.
+    private var hapticReady = true
     /// From the page's leading edge to the container's far one, which is further than the page is
     /// wide where the page stops short of the screen's edge (landscape).
     private let exitDistance: CGFloat
@@ -291,6 +308,11 @@ private final class BackSwipe {
     private static let liftDistance: CGFloat = 80
     private static let cardScale: CGFloat = 0.94
     private static let cardCornerRadius: CGFloat = 36
+    private static let markSize: CGFloat = 54
+    /// From the finger to the circle's center, up and down: clear of a thumb.
+    private static let thumbClearance: CGFloat = 50
+    /// Letting go past this share of the page's width closes the tab (a flick does sooner).
+    static let commit: CGFloat = 0.35
 
     init(webView: WKWebView, in container: UIView, snapshot: PageSnapshot?, close: @escaping () -> Void) {
         self.webView = webView
@@ -313,6 +335,12 @@ private final class BackSwipe {
             underlay.addSubview(view)
         }
         container.insertSubview(underlay, belowSubview: webView)
+        markArea.frame = webView.frame
+        markArea.clipsToBounds = true
+        markArea.isUserInteractionEnabled = false
+        markArea.addSubview(mark)
+        container.insertSubview(markArea, aboveSubview: webView)
+        markY = markArea.bounds.midY
         guard !reduceMotion else { return }
         shadow.frame = webView.frame
         shadow.layer.shadowColor = UIColor.black.cgColor
@@ -326,14 +354,27 @@ private final class BackSwipe {
         webView.layer.masksToBounds = true
     }
 
-    func track(_ translation: CGFloat) {
+    /// Follows the finger (`fingerY` in the container). True when the haptic should tap: the X has just
+    /// gone solid.
+    @discardableResult
+    func track(_ translation: CGFloat, fingerY: CGFloat) -> Bool {
         let distance = max(0, translation)
+        // Above the thumb, which would cover it beside the card's edge; below it where there's no room
+        // above. Clear of the status bar at the top and the bottom bar.
+        let insets = webView.obscuredContentInsets
+        markY = SwipeMark.y(finger: fingerY - markArea.frame.minY, clearance: Self.thumbClearance, top: insets.top,
+                            bottom: markArea.bounds.height - insets.bottom, size: Self.markSize)
         if reduceMotion {
             webView.alpha = 1 - min(1, distance / max(webView.bounds.width, 1))
-            return
+        } else {
+            apply(offset: distance, lift: min(1, distance / Self.liftDistance))
         }
-        let lift = min(1, distance / Self.liftDistance)
-        apply(offset: distance, lift: lift)
+        let wasArmed = armed
+        armed = showMark(distance: distance).isArmed
+        if distance / max(markArea.bounds.width, 1) < Self.commit - 0.05 { hapticReady = true }
+        guard armed, !wasArmed, hapticReady else { return false }
+        hapticReady = false
+        return true
     }
 
     func commit(then completion: @escaping () -> Void) {
@@ -344,6 +385,7 @@ private final class BackSwipe {
             } else {
                 self.apply(offset: self.exitDistance + Self.cardCornerRadius, lift: 1)
             }
+            self.showMark(distance: self.exitDistance + Self.cardCornerRadius, leaving: true)
         } completion: { _ in completion() }
     }
 
@@ -355,6 +397,7 @@ private final class BackSwipe {
             } else {
                 self.apply(offset: 0, lift: 0)
             }
+            self.showMark(distance: 0)
         } completion: { _ in
             Self.reset(self.webView)
             self.tearDown()
@@ -367,6 +410,7 @@ private final class BackSwipe {
     /// it never settles).
     func fadeOut(over destination: WKWebView, in container: UIView, then completion: @escaping () -> Void) {
         shadow.removeFromSuperview()
+        markArea.removeFromSuperview()
         container.bringSubviewToFront(underlay)
         Task {
             var waited = 0
@@ -386,6 +430,7 @@ private final class BackSwipe {
     func tearDown() {
         underlay.removeFromSuperview()
         shadow.removeFromSuperview()
+        markArea.removeFromSuperview()
     }
 
     /// Puts a web view back as `WebViewContainer` hosts it.
@@ -396,6 +441,22 @@ private final class BackSwipe {
         webView.layer.cornerCurve = .circular
     }
 
+    /// The circle for the card `distance` along. `leaving`: the tab is closing, and it goes too.
+    @discardableResult
+    private func showMark(distance: CGFloat, leaving: Bool = false) -> SwipeMark {
+        let width = max(markArea.bounds.width, 1)
+        // The card's left edge: it slides by `distance` and shrinks about its center.
+        let scale = 1 - (1 - Self.cardScale) * min(1, distance / Self.liftDistance)
+        // With Reduce Motion no edge moves: the circle stays put, 16 in from the left.
+        let edge = reduceMotion ? SwipeMark.edge(holdingBackMarkAt: 16, size: Self.markSize)
+            : SwipeMark.edge(ofCardMoved: distance, width: width, scale: scale)
+        var shown = SwipeMark(direction: .back, closes: true, progress: distance / width, commit: Self.commit,
+                              movingEdge: edge, size: Self.markSize)
+        if leaving { (shown.fill, shown.glyph) = (0, 0) }
+        mark.show(shown, y: markY)
+        return shown
+    }
+
     private func apply(offset: CGFloat, lift: CGFloat) {
         let scale = 1 - (1 - Self.cardScale) * lift
         let transform = CGAffineTransform(translationX: offset, y: 0).scaledBy(x: scale, y: scale)
@@ -403,5 +464,46 @@ private final class BackSwipe {
         webView.layer.cornerRadius = Self.cardCornerRadius * lift
         shadow.transform = transform
         shadow.alpha = lift
+    }
+}
+
+/// The circle a swipe that closes the tab shows beside the page (`SwipeMark`): black, with a white X;
+/// white with a near-black one in Dark Mode, where black is lost on a dark page.
+@MainActor
+private final class SwipeMarkView: UIView {
+    /// Its fill as an alpha, which fades its shadow with it (a layer's own shadow opacity doesn't
+    /// animate in a `UIView.animate`).
+    private let disc = UIView()
+    private let glyph = UIImageView(image: UIImage(systemName: "xmark"))
+
+    init(size: CGFloat) {
+        super.init(frame: CGRect(x: 0, y: 0, width: size, height: size))
+        isUserInteractionEnabled = false
+        disc.frame = bounds
+        disc.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .white : .black }
+        disc.layer.cornerRadius = size / 2
+        disc.layer.shadowColor = UIColor.black.cgColor
+        disc.layer.shadowRadius = 5
+        disc.layer.shadowOffset = CGSize(width: 0, height: 2)
+        disc.layer.shadowOpacity = 0.35
+        disc.layer.shadowPath = UIBezierPath(ovalIn: bounds).cgPath
+        disc.alpha = 0
+        addSubview(disc)
+        glyph.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
+        // Gray 950 (#030712), the app's dark.
+        glyph.tintColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(red: 3 / 255, green: 7 / 255, blue: 18 / 255, alpha: 1) : .white }
+        glyph.contentMode = .center
+        glyph.frame = bounds
+        glyph.alpha = 0
+        addSubview(glyph)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func show(_ mark: SwipeMark, y: CGFloat) {
+        center = CGPoint(x: mark.centerX, y: y)
+        disc.alpha = mark.fill
+        glyph.alpha = mark.glyph
     }
 }

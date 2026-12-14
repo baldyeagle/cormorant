@@ -123,6 +123,22 @@ struct TabSwitcherView: View {
                                         Button("Ungroup") { store.ungroupFolder(folder.id) }
                                         Button("Close Folder") { store.closeFolder(folder.id) }
                                     }
+                                case .split(let split, let tabs):
+                                    SplitCard(
+                                        tabs: tabs,
+                                        snapshots: Dictionary(uniqueKeysWithValues: tabs.compactMap { tab in
+                                            store.snapshots[tab.id].map { (tab.id, $0.content) }
+                                        }),
+                                        favicons: store.favicons,
+                                        isActive: tabs.contains { $0.id == store.state.activeTabID },
+                                        accent: accent,
+                                        size: cardSize,
+                                        labelWidth: labelWidth,
+                                        onOpen: { open(split: tabs) },
+                                        onClose: { close(split: split) }
+                                    )
+                                    .modifier(SplitCardMenu(tabs: tabs, onSeparate: { separate(split) },
+                                                            onClose: { close($0) }, onCloseAll: { close(split: split) }))
                                 }
                             }
                             .visualEffect { content, proxy in
@@ -423,6 +439,30 @@ struct TabSwitcherView: View {
         }
     }
 
+    /// The split and its tabs, with a toast to undo it; the card flies up as a tab's does.
+    private func close(split: Split) {
+        closing.insert(split.id)
+        DispatchQueue.main.async {
+            withAnimation(reduceMotion ? .easeOut(duration: 0.2) : Self.closeAnimation) {
+                store.closeSplit(split.id)
+            }
+            closing.remove(split.id)
+        }
+    }
+
+    private func separate(_ split: Split) {
+        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : Self.closeAnimation) { store.unsplit(split.id) }
+    }
+
+    /// The split comes up with the pane last focused, and the switcher slides away onto it.
+    private func open(split tabs: [CormorantCore.Tab]) {
+        guard opening == nil else { return }
+        let pane = tabs.first { $0.id == store.state.activeTabID } ?? tabs.max { $0.lastViewedAt < $1.lastViewedAt }
+        guard let pane else { return }
+        store.activate(pane.id)
+        dismiss()
+    }
+
     /// The switcher goes with the card to its new Space, where it's on top; the toast says where it went.
     private func move(_ tab: CormorantCore.Tab, to spaceID: UUID) {
         guard opening == nil else { return }
@@ -610,6 +650,7 @@ private struct BarButton: View {
 private struct CardMenu: ViewModifier {
     @Environment(BrowserStore.self) private var store
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
     let tab: CormorantCore.Tab
     let onMove: (UUID) -> Void
     let onFolderPrompt: (FolderPrompt) -> Void
@@ -631,9 +672,19 @@ private struct CardMenu: ViewModifier {
                 if !store.moveDestinations(for: tab.id).isEmpty {
                     MoveToSpaceMenu(tabID: tab.id, onMove: onMove)
                 }
+                if let current = store.state.activeTabID, current != tab.id, store.canSplit(tab.id, beside: current) {
+                    Button("Split with Current Tab", systemImage: "rectangle.split.1x2") {
+                        if store.split(with: tab.id, beside: current) { dismiss() }
+                    }
+                }
                 Button("Close Tab", systemImage: "xmark", role: .destructive, action: onClose)
             }
             .accessibilityActions {
+                if let current = store.state.activeTabID, current != tab.id, store.canSplit(tab.id, beside: current) {
+                    Button("Split with Current Tab") {
+                        if store.split(with: tab.id, beside: current) { dismiss() }
+                    }
+                }
                 if store.canPin(tab.id) {
                     Button("Pin Tab") { store.pin(tab.id) }
                 }
@@ -656,6 +707,39 @@ private struct CardMenu: ViewModifier {
         withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.25)) {
             store.removeFromFolder(tab.id)
         }
+    }
+}
+
+/// A split card's long-press menu: Separate, closing one of its tabs, or all of them.
+private struct SplitCardMenu: ViewModifier {
+    let tabs: [CormorantCore.Tab]
+    let onSeparate: () -> Void
+    let onClose: (CormorantCore.Tab) -> Void
+    let onCloseAll: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .contextMenu {
+                Button("Separate", systemImage: "rectangle.portrait.and.arrow.right", action: onSeparate)
+                ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
+                    Button(closeTitle(index), systemImage: "xmark") { onClose(tab) }
+                }
+                Button(tabs.count == 2 ? "Close Both" : "Close All \(tabs.count)", systemImage: "xmark.square",
+                       role: .destructive, action: onCloseAll)
+            }
+            .accessibilityActions {
+                Button("Separate", action: onSeparate)
+                ForEach(Array(tabs.enumerated()), id: \.element.id) { index, tab in
+                    Button(closeTitle(index)) { onClose(tab) }
+                }
+                Button(tabs.count == 2 ? "Close Both" : "Close All \(tabs.count)", action: onCloseAll)
+            }
+    }
+
+    /// Top and bottom as the phone stacks two; by title when there are more.
+    private func closeTitle(_ index: Int) -> String {
+        guard tabs.count == 2 else { return "Close “\(tabs[index].displayTitle)”" }
+        return index == 0 ? "Close Top Tab" : "Close Bottom Tab"
     }
 }
 

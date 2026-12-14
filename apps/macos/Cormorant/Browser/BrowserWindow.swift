@@ -2,6 +2,7 @@ import AppKit
 import CormorantBrowser
 import CormorantCore
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 /// How long the sidebar takes to slide in or out, the page's edge with it.
@@ -52,8 +53,8 @@ struct BrowserWindow: View {
             let titleBar = max(proxy.safeAreaInsets.top, 28)
             let pageLeading = isDocked ? commands.sidebarWidth : 8
             ZStack(alignment: .topLeading) {
-                PageArea(store: store, webView: store.activeSession?.webView, leading: pageLeading, platform: platform,
-                         swipeTarget: pageSwipeTarget)
+                PageArea(store: store, webView: store.activeSession?.webView, split: splitLayout, leading: pageLeading,
+                         platform: platform, swipeTarget: pageSwipeTarget)
                 PageOverlays(store: store)
                     .padding(8)
                     .padding(.leading, pageLeading - 8)
@@ -153,9 +154,15 @@ struct BrowserWindow: View {
         .onChange(of: peekIsOut) { _, out in DevBridge.sidebarPeeks = out }
         #endif
         .onChange(of: commands.spaceRemoval?.title) { _, title in if let title { removalTitle = title } }
-        .onChange(of: store.state.activeTabID) {
+        .onChange(of: store.state.activeTabID) { old, _ in
             commands.isFinding = false
-            commands.isEditingAddress = false
+            // A blank pane focus moved off (to another pane or tab) goes, as the bar's Escape would.
+            if let old { store.closeIfBlankPane(old) }
+            // A blank pane just added (Add Split View) keeps the bar up to say what it shows.
+            if store.activeBlankPane == nil { commands.isEditingAddress = false }
+        }
+        .onChange(of: store.addressFocusRequest) {
+            if store.activeBlankPane != nil, !store.isComposingNewTab { commands.isEditingAddress = true }
         }
         .onChange(of: store.isComposingNewTab) { _, composing in
             if composing { commands.isEditingAddress = false }
@@ -209,6 +216,10 @@ struct BrowserWindow: View {
     private func dismissBar() {
         store.cancelComposing()
         commands.isEditingAddress = false
+        // A pane added for the bar and left blank goes with it, as Arc's does; not one it's loading.
+        if let blank = store.activeBlankPane, store.activeSession?.isLoading != true, store.activeSession?.webView.url == nil {
+            store.close(blank)
+        }
         // Keys go back to the page, so Space and the arrows scroll it; once a new tab's is in place.
         Task {
             guard let webView = store.activeSession?.webView else { return }
@@ -229,9 +240,18 @@ struct BrowserWindow: View {
         return tint.mixed(with: neighbour.color.windowTint(dark: dark), amount: progress).color
     }
 
-    /// The tab on screen, for the back/forward swipe over the page.
+    /// The split on screen, its panes' web views in order; nil when there's none.
+    private var splitLayout: SplitLayout? {
+        guard let split = store.activeSplit, store.paneSessions.count > 1 else { return nil }
+        return SplitLayout(splitID: split.id, axis: split.axis,
+                           panes: store.paneSessions.map { SplitLayout.Pane(tabID: $0.tabID, webView: $0.webView) },
+                           fractions: store.paneFractions(ofSplit: split.id), focusedID: store.state.activeTabID)
+    }
+
+    /// The tab on screen, for the back/forward swipe over the page; none for a split's panes.
     private func pageSwipeTarget() -> PageSwipe.Target? {
-        guard barMode == nil, let session = store.activeSession, let chrome = session.chrome as? MacTabChrome
+        guard barMode == nil, splitLayout == nil, let session = store.activeSession,
+              let chrome = session.chrome as? MacTabChrome
         else { return nil }
         let tabID = session.tabID
         return PageSwipe.Target(
@@ -549,30 +569,54 @@ private struct ToastView: View {
 private struct PageArea: NSViewRepresentable {
     let store: BrowserStore
     let webView: WKWebView?
+    let split: SplitLayout?
     let leading: CGFloat
     let platform: MacBrowserPlatform
     let swipeTarget: () -> PageSwipe.Target?
+    @Environment(\.colorScheme) private var colorScheme
 
     func makeNSView(context: Context) -> PageAreaView {
         let view = PageAreaView(cover: PageCoverView(rootView: PageCover(store: store)))
+        let store = store
+        view.splitView.makeBar = { tabID in
+            let bar = PaneBarView(rootView: PaneBar(store: store, tabID: tabID))
+            bar.sizingOptions = []
+            // At the window's top, it would otherwise be pushed down by the title bar's safe area.
+            bar.safeAreaRegions = []
+            return bar
+        }
+        view.splitView.onResize = { splitID, fractions in store.setPaneFractions(splitID, fractions) }
+        view.onPressPane = { tabID in store.focusPane(tabID) }
+        view.store = store
         platform.backgroundStage = view
         return view
     }
 
     func updateNSView(_ view: PageAreaView, context: Context) {
         view.swipeTarget = swipeTarget
-        view.show(webView)
+        view.splitView.ringColor = NSColor(store.state.activeSpace.color.color)
+        view.show(webView, split: split)
         view.setLeading(leading, animated: context.transaction.animation != nil)
     }
 
     /// Background tabs load on `stage`, at the page's size so they need no relayout once shown, just
     /// past the window's right edge: in the window, so WebKit loads and lays them out, but where no
     /// pointer reaches (a tracking area only counts what's visible) and nothing shows.
-    final class PageAreaView: NSView, BackgroundTabStage {
+    final class PageAreaView: NSView, BackgroundTabStage, PageDropHandler {
         private let page = NSView()
         /// Over the web view, in the page so it slides and rounds with it: the wash and the bird.
         private let cover: PageCoverView
         private let stage = StageView()
+        /// The split on screen's panes, in the page's place, when there's one.
+        let splitView = SplitPanesView()
+        /// A click in a pane that isn't the focused one.
+        var onPressPane: (UUID) -> Void = { _ in }
+        /// For a tab dragged from the sidebar onto the page, to split with what's there.
+        weak var store: BrowserStore?
+        /// Where a tab dragged over the page would go (`PageDropZone`), drawn over the page.
+        fileprivate let dropZone = PageDropZone()
+        /// Takes a sidebar tab dragged over the page, over the web views that would otherwise.
+        private let dropReceiver = PageDropReceiver()
         private var webView: WKWebView?
         private var leading: CGFloat = 8
         /// Where the page's leading edge is drawn: `leading` itself, or on its way there.
@@ -599,6 +643,11 @@ private struct PageArea: NSViewRepresentable {
             page.layer?.borderWidth = 0.5
             addSubview(stage)
             addSubview(page)
+            splitView.isHidden = true
+            addSubview(splitView)
+            addSubview(dropReceiver)
+            addSubview(dropZone)
+            dropReceiver.dropHandler = self
             updateColors()
         }
 
@@ -606,15 +655,136 @@ private struct PageArea: NSViewRepresentable {
 
         override var isFlipped: Bool { true }
 
-        /// The session owns its web view, so the one on screen is swapped in rather than rebuilt.
-        func show(_ newWebView: WKWebView?) {
-            guard newWebView !== webView else { return }
+        /// The session owns its web view, so the one on screen is swapped in rather than rebuilt. With a
+        /// split the panes take the page's place, `newWebView` (the focused one's) among them. The page's tab
+        /// becoming a pane makes room for the others; a pane left alone grows back to the whole page.
+        func show(_ newWebView: WKWebView?, split: SplitLayout?) {
+            if let split {
+                // The tab alone on the page, if it's one of the split's panes now.
+                let single = splitView.isHidden ? split.panes.first { $0.webView === webView && webView != nil }?.tabID : nil
+                // Moving a web view out of its place takes the keys from it: they go to the focused pane.
+                let hadKeys = keysAreIn(page)
+                splitView.cancelCollapse()
+                if webView?.superview === page { webView?.removeFromSuperview() }
+                webView = newWebView
+                page.isHidden = true
+                splitView.isHidden = false
+                splitView.show(split, from: single)
+                if hadKeys, let newWebView, !keysAreIn(newWebView) { window?.makeFirstResponder(newWebView) }
+                return
+            }
+            var hadKeys = false
+            if !splitView.isHidden {
+                if splitView.isCollapsing {
+                    if newWebView === webView { return }
+                    splitView.cancelCollapse()
+                } else if let newWebView, let tabID = splitView.paneID(showing: newWebView) {
+                    // The keys go to the pane that stays now: the one that had them may be going.
+                    if keysAreIn(splitView), !keysAreIn(newWebView) { window?.makeFirstResponder(newWebView) }
+                    webView = newWebView
+                    splitView.collapse(to: tabID) { [weak self] in self?.endSplit() }
+                    return
+                }
+                hadKeys = keysAreIn(splitView)
+                splitView.show(nil)
+                splitView.isHidden = true
+                page.isHidden = false
+            }
+            guard newWebView !== webView || newWebView?.superview !== page else { return }
             if webView?.superview === page { webView?.removeFromSuperview() }
             webView = newWebView
             if let newWebView {
                 newWebView.frame = page.bounds
                 page.addSubview(newWebView, positioned: .below, relativeTo: cover)
+                if hadKeys { window?.makeFirstResponder(newWebView) }
             }
+        }
+
+        /// A split's last pane has grown to the whole page: the page shows it, with the keys if a pane had them.
+        private func endSplit() {
+            let hadKeys = keysAreIn(splitView)
+            splitView.show(nil)
+            splitView.isHidden = true
+            page.isHidden = false
+            if let webView, webView.superview !== page {
+                webView.frame = page.bounds
+                page.addSubview(webView, positioned: .below, relativeTo: cover)
+                if hadKeys { window?.makeFirstResponder(webView) }
+            }
+        }
+
+        /// The window's keys go to something in `view`.
+        private func keysAreIn(_ view: NSView) -> Bool {
+            (window?.firstResponder as? NSView)?.isDescendant(of: view) == true
+        }
+
+        // MARK: A tab dragged onto the page
+
+        /// Where a tab dragged from the sidebar over the page would go: beside the pane under the pointer
+        /// (or the page's tab), on the side of it the pointer's on, along the split (across, for the page).
+        fileprivate func pageDrop(at windowPoint: NSPoint) -> (tabID: UUID, paneID: UUID, side: SplitSide, zone: NSRect)? {
+            guard let store, let tabID = SidebarDropState.started, store.state.tab(tabID) != nil,
+                  isOverPage(at: windowPoint) else { return nil }
+            let point = convert(windowPoint, from: nil)
+            let target: (paneID: UUID, frame: NSRect, axis: SplitAxis)
+            if !splitView.isHidden {
+                guard !splitView.isCollapsing, let axis = splitView.axis,
+                      let pane = splitView.pane(at: splitView.convert(point, from: self)) else { return nil }
+                target = (pane.tabID, splitView.convert(pane.frame, to: self), axis)
+            } else {
+                guard !page.isHidden, page.frame.contains(point), let paneID = store.state.activeTabID else { return nil }
+                target = (paneID, page.frame, .sideBySide)
+            }
+            guard store.canDrop(tabID, beside: target.paneID) else { return nil }
+            let frame = target.frame
+            let side: SplitSide
+            var zone = frame
+            if target.axis == .sideBySide {
+                side = point.x < frame.midX ? .before : .after
+                zone.size.width = frame.width / 2
+                if side == .after { zone.origin.x = frame.midX }
+            } else {
+                side = point.y < frame.midY ? .before : .after
+                zone.size.height = frame.height / 2
+                if side == .after { zone.origin.y = frame.midY }
+            }
+            return (tabID, target.paneID, side, zone)
+        }
+
+        /// The point is over the page or a pane itself, nothing drawn over it (the sidebar slid out, a bar).
+        private func isOverPage(at windowPoint: NSPoint) -> Bool {
+            guard let content = window?.contentView else { return false }
+            let point = content.superview?.convert(windowPoint, from: nil) ?? windowPoint
+            guard let hit = content.hitTest(point) else { return false }
+            return hit === dropReceiver || hit.isDescendant(of: page) || hit.isDescendant(of: splitView)
+        }
+
+        func pageDragMoved(_ sender: any NSDraggingInfo) -> NSDragOperation {
+            guard dragMoved(at: sender.draggingLocation) else { return [] }
+            return sender.draggingSourceOperationMask.contains(.move) ? .move : .generic
+        }
+
+        /// Shows where the dragged tab would go, with a tick each time that changes; false if nowhere.
+        fileprivate func dragMoved(at windowPoint: NSPoint) -> Bool {
+            guard let drop = pageDrop(at: windowPoint) else {
+                dropZone.show(nil, tint: splitView.ringColor)
+                return false
+            }
+            if dropZone.shown != drop.zone {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            }
+            dropZone.show(drop.zone, tint: splitView.ringColor)
+            return true
+        }
+
+        func pageDragEnded() {
+            dropZone.show(nil, tint: splitView.ringColor)
+        }
+
+        func pageDragPerformed(_ sender: any NSDraggingInfo) -> Bool {
+            defer { dropZone.show(nil, tint: splitView.ringColor) }
+            guard let store, let drop = pageDrop(at: sender.draggingLocation) else { return false }
+            return store.drop(drop.tabID, beside: drop.paneID, side: drop.side)
         }
 
         var holdsTabs: Bool { window != nil }
@@ -665,8 +835,17 @@ private struct PageArea: NSViewRepresentable {
             focusObservers.forEach(NotificationCenter.default.removeObserver)
             focusObservers = []
             guard let window else { return stopSliding() }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.scrollWheel, .leftMouseDown, .rightMouseDown]) { [weak self] event in
                 guard let self, event.window === window else { return event }
+                // A press ends any sidebar drag, so the page's drop catcher is out of the way of the
+                // hit-tests below, whichever of the press monitors runs first.
+                if event.type == .leftMouseDown { SidebarDropState.started = nil }
+                // A click in a pane focuses it, and goes on to the page.
+                if event.type != .scrollWheel, !splitView.isHidden, isOver(splitView, event),
+                   let tabID = splitView.paneID(atWindowPoint: event.locationInWindow) {
+                    onPressPane(tabID)
+                }
+                if event.type == .rightMouseDown { return event }
                 if event.type == .leftMouseDown {
                     // Picture the page now, in case the click is on a link and it goes.
                     if isOverPage(event) { swipeTarget()?.pictures.takePicture() }
@@ -689,9 +868,15 @@ private struct PageArea: NSViewRepresentable {
 
         /// The event is over the page itself, not something drawn over it (the sidebar, a bar, a toast).
         private func isOverPage(_ event: NSEvent) -> Bool {
-            guard let webView, let content = window?.contentView else { return false }
+            guard let webView else { return false }
+            return isOver(webView, event)
+        }
+
+        /// The event is over `view` itself, not something drawn over it.
+        private func isOver(_ view: NSView, _ event: NSEvent) -> Bool {
+            guard let content = window?.contentView else { return false }
             let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
-            return content.hitTest(point)?.isDescendant(of: webView) == true
+            return content.hitTest(point)?.isDescendant(of: view) == true
         }
 
         override func layout() {
@@ -709,9 +894,13 @@ private struct PageArea: NSViewRepresentable {
         }
 
         private func placePage() {
+            dropZone.frame = bounds
+            dropReceiver.frame = restingPageFrame
             if !swipe.isSwiping { page.frame = restingPageFrame }
+            splitView.frame = restingPageFrame
             swipe.placeCover()
-            webView?.frame = page.bounds
+            // Not while it's a pane's: its pane sizes it.
+            if webView?.superview === page { webView?.frame = page.bounds }
             cover.frame = page.bounds
             // The size the page will have once the sidebar's slide is done, not on its way.
             let size = NSSize(width: max(bounds.width - leading - 8, 0), height: page.frame.height)
@@ -751,6 +940,14 @@ private struct PageArea: NSViewRepresentable {
 
 #if DEBUG
 extension PageArea.PageAreaView: DevBridgePageArea {
+    func probePageDrop(_ tabID: UUID, at windowPoint: NSPoint, perform: Bool) -> Bool {
+        SidebarDropState.started = tabID
+        guard perform else { return dragMoved(at: windowPoint) }
+        dropZone.show(nil, tint: splitView.ringColor)
+        guard let store, let drop = pageDrop(at: windowPoint) else { return false }
+        return store.drop(drop.tabID, beside: drop.paneID, side: drop.side)
+    }
+
     var shownWebView: WKWebView? { webView }
     var pageView: NSView { page }
     var isSwiping: Bool { swipe.isSwiping }

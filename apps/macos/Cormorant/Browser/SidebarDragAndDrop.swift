@@ -228,6 +228,8 @@ struct SidebarDropDelegate: DropDelegate {
         defer { drops.end(store: store, into: into) }
         guard let drag = drops.dragging, let plan = drops.plan else { return false }
         let moved = store.drop(drag, at: plan.drop)
+        // Dropped onto a tab to split with it: the split comes up, with what was dragged focused.
+        if moved, case .split = plan.drop, case .tab(let tabID) = drag { store.activate(tabID) }
         #if DEBUG
         SidebarDropState.log.notice("Dropped \(String(describing: drag), privacy: .public) at \(String(describing: plan.drop), privacy: .public): \(moved)")
         #endif
@@ -274,6 +276,7 @@ struct SidebarDropDelegate: DropDelegate {
         let drag: SidebarDrag? = if state.tab(id) != nil { .tab(id) }
             else if state.folder(id) != nil { .folder(id) }
             else if state.liveFolder(id) != nil { .liveFolder(id) }
+            else if state.split(id) != nil { .split(id) }
             else { nil }
         return drag.flatMap { state.spaceID(of: $0) == spaceID ? $0 : nil }
     }
@@ -311,8 +314,10 @@ struct SidebarDropDelegate: DropDelegate {
     }
 
     private func plan(for drag: SidebarDrag, at location: CGPoint) -> SidebarDropPlan? {
-        guard let plan = SidebarDropLayout.plan(at: location, rows: rows(), dragging: drag, indent: indent),
-              store.state.canDrop(drag, at: plan.drop) else { return nil }
+        let state = store.state
+        guard let plan = SidebarDropLayout.plan(at: location, rows: rows(), dragging: drag, indent: indent,
+                                                canSplitOnto: { state.canDrop(drag, at: .split(with: $0, side: $1)) }),
+              state.canDrop(drag, at: plan.drop) else { return nil }
         return plan
     }
 
@@ -390,10 +395,13 @@ struct SidebarDragGhost: View {
     var body: some View {
         if let pointer = drops.pointer, let drag = drops.dragging {
             let isTile = if case .tiles = drops.plan?.drop, case .tab = drag { true } else { false }
-            let size = isTile ? drops.tileSize : CGSize(width: 220, height: sidebarRow.height)
+            // Over a tab or split to split with, just its icon, so the place it'd go shows.
+            let isOntoSplit = if case .split = drops.plan?.drop { true } else { false }
+            let size = isTile ? drops.tileSize
+                : isOntoSplit ? CGSize(width: 34, height: 26) : CGSize(width: 220, height: sidebarRow.height)
             ZStack {
-                if isTile, case .tab(let tabID) = drag, let tab = store.state.tab(tabID) {
-                    Favicon(url: tab.pinnedURL ?? tab.url, store: store, size: 20)
+                if isTile || isOntoSplit, case .tab(let tabID) = drag, let tab = store.state.tab(tabID) {
+                    Favicon(url: tab.pinnedURL ?? tab.url, store: store, size: isTile ? 20 : 14)
                         .transition(.opacity)
                 } else {
                     row(for: drag)
@@ -438,6 +446,12 @@ struct SidebarDragGhost: View {
                     LiveFolderGlyph(icon: folder.icon, isOpen: false)
                     Text(folder.name).fontWeight(sidebarRow.folderWeight)
                 }
+            case .split(let id):
+                let tabs = state.tabs(inSplit: id)
+                HStack(spacing: 4) {
+                    ForEach(tabs) { Favicon(url: $0.url, store: store) }
+                }
+                Text(tabs.map(\.displayTitle).joined(separator: " · "))
             }
         }
         .lineLimit(1)
@@ -460,7 +474,7 @@ struct SidebarDropIndicator: View {
             }
             .frame(width: maxX - minX + 4)
             .position(x: (minX + maxX) / 2 - 2, y: y)
-        case .tileSlot:
+        case .tileSlot, .splitSlot:
             EmptyView()
         case .into(let frame):
             RoundedRectangle(cornerRadius: 8)

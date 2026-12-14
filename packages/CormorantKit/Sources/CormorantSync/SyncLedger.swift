@@ -83,7 +83,7 @@ public struct SyncLedger: Codable, Sendable, Equatable {
     /// is no longer.
     public mutating func noteLocalChange(from old: BrowserState.Shared, to new: BrowserState.Shared) {
         let before = SyncSnapshot.ids(of: old), after = SyncSnapshot.ids(of: new)
-        pendingDeletes.formUnion(before.subtracting(after).filter { baseline[$0] != nil && $0.kind != .folder })
+        pendingDeletes.formUnion(before.subtracting(after).filter { baseline[$0] != nil && !$0.kind.isMadeOfTabs })
         pendingDeletes.subtract(after)
     }
 
@@ -108,7 +108,7 @@ public struct SyncLedger: Codable, Sendable, Equatable {
     public func pendingChanges(local: BrowserState.Shared) -> Changes {
         let records = records(of: local)
         var changes = Changes(deletes: pendingDeletes.subtracting(records.keys).subtracting(unreadable))
-        changes.deletes.formUnion(unusedFolders(records))
+        changes.deletes.formUnion(unusedGroups(records))
         changes.isMinor = changes.deletes.isEmpty
         for (id, record) in records where baseline[id] != record && !unreadable.contains(id) && deferred[id] == nil {
             changes.saves[id] = record
@@ -124,16 +124,16 @@ public struct SyncLedger: Codable, Sendable, Equatable {
         return changes
     }
 
-    /// The cloud's folders that no tab is in: not here (`records` is the state's), and no tab's record
-    /// in the cloud, or set aside, names them. None while a tab's record can't be read: it may.
-    private func unusedFolders(_ records: SyncSnapshot) -> Set<SyncRecordID> {
+    /// The cloud's folders and splits that no tab is in: not here (`records` is the state's), and no tab's
+    /// record in the cloud, or set aside, names them. None while a tab's record can't be read: it may.
+    private func unusedGroups(_ records: SyncSnapshot) -> Set<SyncRecordID> {
         guard !unreadable.contains(where: { $0.kind == .tab }) else { return [] }
-        let gone = baseline.keys.filter { $0.kind == .folder && records[$0] == nil && !unreadable.contains($0) }
+        let gone = baseline.keys.filter { $0.kind.isMadeOfTabs && records[$0] == nil && !unreadable.contains($0) }
         guard !gone.isEmpty else { return [] }
         var used = Set<SyncRecordID>()
         for known in [baseline, deferred] {
             for (id, record) in known where id.kind == .tab {
-                used.formUnion(record.requirements(id: id).filter { $0.kind == .folder })
+                used.formUnion(record.requirements(id: id).filter(\.kind.isMadeOfTabs))
             }
         }
         return Set(gone).subtracting(used)
@@ -143,8 +143,8 @@ public struct SyncLedger: Codable, Sendable, Equatable {
     /// (a tab closed just after it opened): the cloud has it now, so its removal is owed.
     public mutating func sent(_ id: SyncRecordID, _ record: SyncRecord, stillHere: Bool = true) {
         baseline[id] = record
-        // Not a folder: one no tab is in goes by `unusedFolders`, once no tab's record names it.
-        if !stillHere, id.kind != .folder { pendingDeletes.insert(id) }
+        // Not a folder or split: one no tab is in goes by `unusedGroups`, once no tab's record names it.
+        if !stillHere, !id.kind.isMadeOfTabs { pendingDeletes.insert(id) }
     }
 
     /// The cloud no longer has the record: a removal confirmed.
@@ -208,7 +208,7 @@ public struct SyncLedger: Codable, Sendable, Equatable {
         for id in deletes {
             forget(id)
             before[id] = nil
-            records[id] = id.kind == .folder ? mine[id] : nil
+            records[id] = id.kind.isMadeOfTabs ? mine[id] : nil
         }
         var waiting = true
         while waiting {
@@ -225,8 +225,9 @@ public struct SyncLedger: Codable, Sendable, Equatable {
             }
         }
         var shared = records.shared
-        let used = Set(shared.tabs.compactMap(\.folderID))
+        let used = Set(shared.tabs.compactMap(\.folderID)), usedSplits = Set(shared.tabs.compactMap(\.splitID))
         shared.folders.removeAll { !used.contains($0.id) }
+        shared.splits.removeAll { !usedSplits.contains($0.id) }
         return shared
     }
 

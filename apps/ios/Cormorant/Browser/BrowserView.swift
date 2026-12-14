@@ -34,7 +34,12 @@ struct BrowserView: View {
     /// The page, the bar, the search panel and the toast, before the sheets and covers on them.
     private var screen: some View {
         ZStack {
-            if let session = store.activeSession {
+            if store.showsSplit {
+                // As the page is, below.
+                SplitScreen(barHeight: barHeight)
+                    .ignoresSafeArea(.container, edges: store.pageRunsUnderStatusBar ? .all : [.horizontal, .bottom])
+                    .ignoresSafeArea(.keyboard)
+            } else if let session = store.activeSession {
                 // Under the status bar (unless that's off), and under the bottom bar so its inset
                 // scrolls the page clear of it. The container also runs to the screen's edges at the
                 // sides, for swipes that start there; the page in it doesn't (landscape, or a
@@ -50,7 +55,8 @@ struct BrowserView: View {
             // Both are there at once (a new tab's web view is blank until it loads), and fade off the
             // page once it has drawn.
             ZStack {
-                if store.showsWash {
+                // Not over a split: the other pane has its page up.
+                if store.showsWash, !store.showsSplit {
                     SpaceWash(color: washColor, holdsStill: Self.washHoldsStill)
                         .transition(.asymmetric(insertion: .identity, removal: .opacity))
                 }

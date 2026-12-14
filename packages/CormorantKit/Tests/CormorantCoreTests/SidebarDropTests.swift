@@ -31,6 +31,7 @@ import Testing
                 switch item {
                 case .tab(let tab): tab.title
                 case .folder(let folder, let tabs): "\(folder.name)[\(tabs.map(\.title).joined(separator: ","))]"
+                case .split(_, let tabs): "<\(tabs.map(\.title).joined(separator: "|"))>"
                 }
             }.joined(separator: ",")
         }

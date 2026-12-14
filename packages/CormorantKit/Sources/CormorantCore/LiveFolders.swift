@@ -202,7 +202,7 @@ extension BrowserState {
     public mutating func adopt(_ tabID: UUID, intoLiveFolder folderID: UUID, item itemID: String) {
         guard let folder = liveFolder(folderID), let index = tabs.firstIndex(where: { $0.id == tabID }),
               !tabs[index].isPinned, !tabs[index].isIncognito, tabs[index].folderID == nil,
-              tabs[index].spaceID == folder.spaceID, !tabs[index].isInLiveFolder,
+              tabs[index].splitID == nil, tabs[index].spaceID == folder.spaceID, !tabs[index].isInLiveFolder,
               liveFolderTab(folderID, item: itemID) == nil else { return }
         tabs[index].liveFolderID = folderID
         tabs[index].liveFolderItemID = itemID

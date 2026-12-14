@@ -153,7 +153,14 @@ struct SidebarItemRows: View {
     var body: some View {
         switch item {
         case .tab(let tab):
+            // A tab dragged onto it shows the split it'd make.
+            let slot = pinned ? nil : context.drops.splitSlot(onto: tab.id)
             TabRow(tab: tab, context: context, indented: false)
+                .opacity(slot == nil ? 1 : 0)
+                .overlay {
+                    if let slot { SplitDropPreview(tab: tab, side: slot, context: context).transition(.opacity) }
+                }
+                .animation(.snappy(duration: 0.16), value: slot == nil)
                 .sidebarDropRow(pinned ? .pinned(tab.id, isFolder: false, isOpen: false)
                     : .listed(tab.id, isFolder: false, isOpen: false), in: context.drops)
                 .sidebarDrag(.tab(tab.id))
@@ -170,6 +177,11 @@ struct SidebarItemRows: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
+        case .split(let split, let tabs):
+            SplitRow(split: split, tabs: tabs, context: context)
+                .sidebarDropRow(pinned ? .pinned(split.id, isFolder: false, isOpen: false)
+                    : .listed(split.id, isFolder: false, isOpen: false), in: context.drops)
+                .sidebarDrag(.split(split.id))
         }
     }
 }
@@ -367,6 +379,13 @@ struct TabMenu: View {
         }
         if tab.folderID != nil {
             Button("Remove from Folder") { withAnimation(.snappy(duration: 0.22)) { store.removeFromFolder(tab.id) } }
+        }
+        if store.state.shownSplit(of: tab.id) == nil, store.canAddPane(beside: tab.id) {
+            // A blank pane beside it, with the command bar up to say what it shows.
+            Button("Add Split View") {
+                store.activate(tab.id)
+                store.addPane(beside: tab.id)
+            }
         }
         let destinations = store.moveDestinations(for: tab.id).filter { !$0.isCurrent }
         if !destinations.isEmpty {

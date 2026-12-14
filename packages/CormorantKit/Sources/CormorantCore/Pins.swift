@@ -95,8 +95,10 @@ extension BrowserState {
     /// can. It leaves any folder it was in, and keeps any name Rename gave it. Returns whether it pinned.
     @discardableResult
     public mutating func pin(tabID: UUID, place: PinPlace = .tile) -> Bool {
-        guard canPin(tabID), let index = tabs.firstIndex(where: { $0.id == tabID }),
-              let url = tabs[index].url else { return false }
+        guard canPin(tabID), tabs.contains(where: { $0.id == tabID }) else { return false }
+        // A pin is in no split: the one it leaves ends if that leaves one tab in it.
+        takeOutOfSplit(tabID)
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }), let url = tabs[index].url else { return false }
         var tab = tabs.remove(at: index)
         tab.kind = .pinned
         tab.pinnedURL = url

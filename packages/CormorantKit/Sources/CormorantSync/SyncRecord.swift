@@ -1,11 +1,17 @@
 import CormorantCore
 import Foundation
 
-/// Names a synced record: a Space, a profile, an open tab, a folder, a live folder, an archived tab, the
-/// settings set for everywhere, or one of the two lists that keep order. Only ever sent encrypted (`SyncCipher`).
+/// Names a synced record: a Space, a profile, an open tab, a folder, a split, a live folder, an archived
+/// tab, the settings set for everywhere, or one of the two lists that keep order. Only ever sent encrypted
+/// (`SyncCipher`). A build that doesn't know a kind (a split, to one from before them) can't open its
+/// records, and leaves them be.
 public struct SyncRecordID: Hashable, Sendable, Codable, CustomStringConvertible {
     public enum Kind: String, Sendable, CaseIterable {
-        case space, profile, folder, tab, archived, order, liveFolder, settings
+        case space, profile, folder, tab, archived, order, liveFolder, settings, split
+
+        /// A folder or split: made of its tabs, so never deleted for going away here, only once no tab's
+        /// record names it (`SyncLedger.unusedGroups`), and only sent with a tab that's in it.
+        public var isMadeOfTabs: Bool { self == .folder || self == .split }
     }
 
     /// `<kind>.<UUID>`, or `order.spaces` / `order.tabs`.
@@ -22,6 +28,7 @@ public struct SyncRecordID: Hashable, Sendable, Codable, CustomStringConvertible
     public static func space(_ id: UUID) -> SyncRecordID { SyncRecordID(.space, id.uuidString) }
     public static func profile(_ id: UUID) -> SyncRecordID { SyncRecordID(.profile, id.uuidString) }
     public static func folder(_ id: UUID) -> SyncRecordID { SyncRecordID(.folder, id.uuidString) }
+    public static func split(_ id: UUID) -> SyncRecordID { SyncRecordID(.split, id.uuidString) }
     public static func tab(_ id: UUID) -> SyncRecordID { SyncRecordID(.tab, id.uuidString) }
     public static func archived(_ id: UUID) -> SyncRecordID { SyncRecordID(.archived, id.uuidString) }
     public static func liveFolder(_ id: UUID) -> SyncRecordID { SyncRecordID(.liveFolder, id.uuidString) }
@@ -49,7 +56,7 @@ public struct SyncRecordID: Hashable, Sendable, Codable, CustomStringConvertible
     }
 }
 
-/// A synced record's fields: the JSON of a `Space`, `Profile`, `Tab`, `Folder`, `LiveFolder` or `ArchivedTab`,
+/// A synced record's fields: the JSON of a `Space`, `Profile`, `Tab`, `Folder`, `Split`, `LiveFolder` or `ArchivedTab`,
 /// a setting's value per field for the settings, or `ids` for an order list.
 public struct SyncRecord: Hashable, Sendable, Codable {
     public var fields: [String: JSONValue]
@@ -76,13 +83,14 @@ extension SyncRecord {
         case .tab: SyncJSON.decode(Tab.self, from: fields) != nil
         case .archived: SyncJSON.decode(ArchivedTab.self, from: fields) != nil
         case .folder: SyncJSON.decode(Folder.self, from: fields) != nil
+        case .split: SyncJSON.decode(Split.self, from: fields) != nil
         case .liveFolder: SyncJSON.decode(LiveFolder.self, from: fields) != nil
         case .order, .settings: true
         }
     }
 
-    /// The records this one points at, which have to be here before it's shown: a tab's Space and
-    /// folder, a Space's profile, a folder's Space. Without them the state would repair the reference
+    /// The records this one points at, which have to be here before it's shown: a tab's Space, folder
+    /// and split, a Space's profile, a folder's or split's Space. Without them the state would repair the reference
     /// (a tab moved to Home, say), and the repair would be sent back as if it were a change.
     func requirements(id: SyncRecordID) -> [SyncRecordID] {
         func reference(_ field: String, _ make: (UUID) -> SyncRecordID) -> SyncRecordID? {
@@ -92,9 +100,11 @@ extension SyncRecord {
         return switch id.kind {
         // Not its live folder: a tab that names one that's gone (or not here yet) is an ordinary tab
         // until it is, so it never waits on one that may never come.
-        case .tab: [reference("spaceID", SyncRecordID.space), reference("folderID", SyncRecordID.folder)].compactMap { $0 }
+        case .tab:
+            [reference("spaceID", SyncRecordID.space), reference("folderID", SyncRecordID.folder),
+             reference("splitID", SyncRecordID.split)].compactMap { $0 }
         case .space: [reference("profileID", SyncRecordID.profile)].compactMap { $0 }
-        case .folder, .liveFolder: [reference("spaceID", SyncRecordID.space)].compactMap { $0 }
+        case .folder, .split, .liveFolder: [reference("spaceID", SyncRecordID.space)].compactMap { $0 }
         case .profile, .archived, .order, .settings: []
         }
     }
@@ -125,6 +135,7 @@ extension SyncSnapshot {
         for profile in shared.profiles { add(.profile(profile.id), profile) }
         for tab in shared.tabs where BrowserState.isShared(tab) { add(.tab(tab.id), tab) }
         for folder in shared.folders { add(.folder(folder.id), folder) }
+        for split in shared.splits { add(.split(split.id), split) }
         for folder in shared.liveFolders { add(.liveFolder(folder.id), folder) }
         for tab in shared.archived { add(.archived(tab.id), tab) }
         // Each setting its own field, so two devices changing different ones merge, and resetting one is
@@ -148,6 +159,7 @@ extension SyncSnapshot {
         ids.formUnion(shared.profiles.map { .profile($0.id) })
         ids.formUnion(shared.tabs.filter(BrowserState.isShared).map { .tab($0.id) })
         ids.formUnion(shared.folders.map { .folder($0.id) })
+        ids.formUnion(shared.splits.map { .split($0.id) })
         ids.formUnion(shared.archived.map { .archived($0.id) })
         return ids
     }
@@ -173,6 +185,7 @@ extension SyncSnapshot {
             tabs: ordered(models(.tab, Tab.self).filter(BrowserState.isShared), by: .tabOrder),
             folders: models(.folder, Folder.self),
             liveFolders: models(.liveFolder, LiveFolder.self),
+            splits: models(.split, Split.self),
             everywhereSettings: (self[.everywhereSettings]?.fields ?? [:]).compactMapValues(SyncJSON.setting),
             archived: models(.archived, ArchivedTab.self).sorted { ($0.archivedAt, $0.id.uuidString) < ($1.archivedAt, $1.id.uuidString) }
         )

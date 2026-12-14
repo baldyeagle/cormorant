@@ -64,6 +64,9 @@ public enum SidebarDropRow: Hashable, Sendable {
             let own: SidebarDropRow = pinned ? .pinned(folder.id, isFolder: true, isOpen: folder.isOpen)
                 : .listed(folder.id, isFolder: true, isOpen: folder.isOpen)
             return [own] + (folder.isOpen ? tabs.map { .inFolder($0.id, folder: folder.id) } : [])
+        case .split(let split, _):
+            // One row, its panes side by side in it.
+            return [pinned ? .pinned(split.id, isFolder: false, isOpen: false) : .listed(split.id, isFolder: false, isOpen: false)]
         }
     }
 }
@@ -78,6 +81,9 @@ public struct SidebarDropPlan: Equatable, Sendable {
         case tileSlot
         /// The row it goes into, lit: a folder, or an empty place.
         case into(CGRect)
+        /// The tab or split it's dropped onto shows the split it'll make, a place for it on the drop's
+        /// side (`SidebarDrop.split(with:side:)`): drawn by that row.
+        case splitSlot
     }
 
     public let drop: SidebarDrop
@@ -95,12 +101,14 @@ public struct SidebarDropPlan: Equatable, Sendable {
 /// Finds where a drag lands from the pointer and the rows as drawn (in display order, each with its
 /// frame). Level with the tiles, before the tile whose left half it's on, or after the one whose right
 /// half it's on; over the slot, where the slot is. Over a row, before it in its top
-/// half, after it in its bottom half; over a folder's middle half (a tab dragged), into the folder.
+/// half, after it in its bottom half; over a folder's middle half (a tab dragged), into the folder; over
+/// the middle half of one of the other tabs or a split that `canSplitOnto` allows (a tab dragged), onto it
+/// to split, on the side of it the pointer's on.
 /// A dragged folder or live folder treats any folder with its tabs as one row. Above or between rows, the nearest
 /// one's edge; in the space under the list, last among the other tabs.
 public enum SidebarDropLayout {
     public static func plan(at point: CGPoint, rows: [(row: SidebarDropRow, frame: CGRect)], dragging: SidebarDrag,
-                            indent: CGFloat) -> SidebarDropPlan? {
+                            indent: CGFloat, canSplitOnto: (UUID, SplitSide) -> Bool = { _, _ in false }) -> SidebarDropPlan? {
         let cells = rows.filter(\.row.isTileCell)
         if let first = cells.first {
             let grid = cells.dropFirst().reduce(first.frame) { $0.union($1.frame) }
@@ -152,6 +160,10 @@ public enum SidebarDropLayout {
                     return SidebarDropPlan(drop: .folder(id, before: first), indicator: line(frame.maxY + 1, indented: true))
                 }
                 return SidebarDropPlan(drop: before(next(after: index, in: list, section: section)), indicator: below)
+            }
+            let side: SplitSide = point.x < frame.midX ? .before : .after
+            if section == .listed, !isFolder, case .tab = dragging, fraction >= 0.25, fraction < 0.75, canSplitOnto(id, side) {
+                return SidebarDropPlan(drop: .split(with: id, side: side), indicator: .splitSlot)
             }
             return lower
                 ? SidebarDropPlan(drop: before(next(after: index, in: list, section: section)), indicator: below)

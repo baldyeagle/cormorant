@@ -314,6 +314,8 @@ struct CommandBar: View {
             case .folder(let folder, let tabs):
                 rows.append(.folder(folder, tabs: tabs))
                 if openFolderID == folder.id { rows += tabs.map(Row.folderTab) }
+            case .split(_, let tabs):
+                rows += tabs.map(Row.tab)
             }
         }
         for folder in shown.liveFolders {
@@ -573,6 +575,8 @@ struct CommandBar: View {
         case .pasteAndGo:
             if let pasted = NSPasteboard.general.string(forType: .string) { store.submit(pasted) }
         case .tab(let tab), .folderTab(let tab):
+            // A blank pane (Add Split View) takes the tab chosen for it, where it can.
+            if let blank = store.activeBlankPane, store.fillBlankPane(blank, with: tab.id) { break }
             store.activate(tab.id)
         case .folder(let folder, _):
             // Opens or closes in place; the bar stays.

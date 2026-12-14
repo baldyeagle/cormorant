@@ -281,7 +281,7 @@ struct WebViewContainer: UIViewRepresentable {
 /// One back-swipe-to-close, after Arc: the page lifts into a slightly smaller rounded card that
 /// follows the finger, over the destination tab's snapshot, with a circle beside it above the thumb
 /// (`SwipeMark`): an X from the start that goes solid once letting go closes the tab. With Reduce
-/// Motion the page stays put and fades instead, and the circle only peeks in from the edge.
+/// Motion the page stays put and fades instead, and the circle fades in and out near the left edge.
 @MainActor
 private final class BackSwipe {
     let close: () -> Void
@@ -447,9 +447,11 @@ private final class BackSwipe {
         let width = max(markArea.bounds.width, 1)
         // The card's left edge: it slides by `distance` and shrinks about its center.
         let scale = 1 - (1 - Self.cardScale) * min(1, distance / Self.liftDistance)
-        let edge = reduceMotion ? 0 : distance + width * (1 - scale) / 2
+        // With Reduce Motion no edge moves: the circle stays put, 16 in from the left.
+        let edge = reduceMotion ? SwipeMark.edge(holdingBackMarkAt: 16, size: Self.markSize)
+            : SwipeMark.edge(ofCardMoved: distance, width: width, scale: scale)
         var shown = SwipeMark(direction: .back, closes: true, progress: distance / width, commit: Self.commit,
-                              width: width, movingEdge: edge, size: Self.markSize)
+                              movingEdge: edge, size: Self.markSize)
         if leaving { (shown.fill, shown.glyph) = (0, 0) }
         mark.show(shown, y: markY)
         return shown
@@ -465,7 +467,8 @@ private final class BackSwipe {
     }
 }
 
-/// The circle a swipe that closes the tab shows beside the page (`SwipeMark`): black, with a white X.
+/// The circle a swipe that closes the tab shows beside the page (`SwipeMark`): black, with a white X;
+/// white with a near-black one in Dark Mode, where black is lost on a dark page.
 @MainActor
 private final class SwipeMarkView: UIView {
     /// Its fill as an alpha, which fades its shadow with it (a layer's own shadow opacity doesn't
@@ -477,7 +480,7 @@ private final class SwipeMarkView: UIView {
         super.init(frame: CGRect(x: 0, y: 0, width: size, height: size))
         isUserInteractionEnabled = false
         disc.frame = bounds
-        disc.backgroundColor = .black
+        disc.backgroundColor = UIColor { $0.userInterfaceStyle == .dark ? .white : .black }
         disc.layer.cornerRadius = size / 2
         disc.layer.shadowColor = UIColor.black.cgColor
         disc.layer.shadowRadius = 5
@@ -487,7 +490,9 @@ private final class SwipeMarkView: UIView {
         disc.alpha = 0
         addSubview(disc)
         glyph.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 20, weight: .semibold)
-        glyph.tintColor = .white
+        // Gray 950 (#030712), the app's dark.
+        glyph.tintColor = UIColor { $0.userInterfaceStyle == .dark
+            ? UIColor(red: 3 / 255, green: 7 / 255, blue: 18 / 255, alpha: 1) : .white }
         glyph.contentMode = .center
         glyph.frame = bounds
         glyph.alpha = 0

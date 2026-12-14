@@ -7,12 +7,12 @@ import Testing
     private let size: CGFloat = 60
 
     private func back(_ progress: CGFloat, closes: Bool = false) -> SwipeMark {
-        SwipeMark(direction: .back, closes: closes, progress: progress, commit: 0.25, width: width,
+        SwipeMark(direction: .back, closes: closes, progress: progress, commit: 0.25,
                   movingEdge: width * progress, size: size)
     }
 
     private func forward(_ progress: CGFloat) -> SwipeMark {
-        SwipeMark(direction: .forward, closes: false, progress: progress, commit: 0.25, width: width,
+        SwipeMark(direction: .forward, closes: false, progress: progress, commit: 0.25,
                   movingEdge: width * (1 - progress), size: size)
     }
 
@@ -22,23 +22,21 @@ import Testing
         #expect(!mark.isArmed)
     }
 
-    @Test func backPeeksInFromTheLeftThenRidesBesideThePage() {
-        // Barely moved: the page's edge is 5 in, so the circle peeks in from the side instead.
-        let early = back(0.005)
-        #expect(early.centerX + size / 2 < size / 2)
-        #expect(early.centerX > -size / 2)
+    @Test func backRidesBesideThePageFromTheStart() {
+        // Barely moved: still off to the left, coming in with the page's edge.
+        #expect(back(0.005).centerX + size / 2 < 0)
         // Well along: just left of the page's edge, in the gap it opened.
-        let along = back(0.4)
-        #expect(along.centerX + size / 2 + SwipeMark.gap == 400)
+        #expect(back(0.4).centerX + size / 2 + SwipeMark.gap == 400)
+        // Back where it started (a cancel): off to the left again, not held at the side.
+        #expect(back(0).centerX + size / 2 <= 0)
     }
 
-    @Test func forwardPeeksInFromTheRightThenRidesOnTheIncomingPage() {
-        let early = forward(0.005)
-        #expect(early.centerX - size / 2 > width - size / 2)
-        #expect(early.centerX - size / 2 < width)
+    @Test func forwardRidesOnTheIncomingPageFromTheStart() {
+        // Barely moved: still off to the right, coming in on the page's leading edge.
+        #expect(forward(0.005).centerX - size / 2 > width)
         // On the page coming in, just past its leading edge.
-        let along = forward(0.4)
-        #expect(along.centerX - size / 2 - SwipeMark.gap == 600)
+        #expect(forward(0.4).centerX - size / 2 - SwipeMark.gap == 600)
+        #expect(forward(0).centerX - size / 2 >= width)
     }
 
     @Test func fillsInAsItNearsTheCommitPoint() {
@@ -62,7 +60,8 @@ import Testing
     }
 
     @Test func progressOutsideZeroToOneIsClamped() {
-        #expect(back(-0.2) == back(0))
+        let before = back(-0.2)
+        #expect(before.fill == 0 && before.glyph == 0 && !before.isArmed)
         let past = back(1.4, closes: true)
         let end = back(1, closes: true)
         #expect(past.symbol == .close)
@@ -70,6 +69,24 @@ import Testing
         #expect(past.fill == end.fill && past.glyph == end.glyph)
         let pastForward = forward(1.4)
         #expect(pastForward.isArmed && pastForward.fill == forward(1).fill)
+    }
+
+    @Test func ridesBesideACardThatShrinksAsItSlides() {
+        // 400 wide, 100 along, shrunk to 0.94: its left edge is 12 further in than the finger moved it.
+        let edge = SwipeMark.edge(ofCardMoved: 100, width: 400, scale: 0.94)
+        #expect(abs(edge - 112) < 0.001)
+        let mark = SwipeMark(direction: .back, closes: true, progress: 0.25, commit: 0.35, movingEdge: edge, size: 54)
+        #expect(abs(mark.centerX + 27 + SwipeMark.gap - 112) < 0.001)
+        // Not lifted yet: the finger's distance.
+        #expect(SwipeMark.edge(ofCardMoved: 30, width: 400, scale: 1) == 30)
+    }
+
+    @Test func whereNothingSlidesItStaysPutInFromTheLeft() {
+        let edge = SwipeMark.edge(holdingBackMarkAt: 16, size: 54)
+        for progress in [0.05, 0.2, 0.5] as [CGFloat] {
+            let mark = SwipeMark(direction: .back, closes: true, progress: progress, commit: 0.35, movingEdge: edge, size: 54)
+            #expect(mark.centerX - 27 == 16)
+        }
     }
 
     // A page 800 tall, 50 under the status bar at the top, the bar over its last 100.

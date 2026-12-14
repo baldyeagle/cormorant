@@ -161,17 +161,22 @@ final class PageSwipe {
     }
 
     /// The circle beside the sliding page (`SwipeMark`): an arrow, or an X on a swipe that closes the
-    /// tab. Over the page and the picture both, clipped to where the page sits.
+    /// tab. Over the page and the picture both, clipped to where the page sits. Black with a white
+    /// symbol; white with a near-black one in Dark Mode, where black is lost on a dark page.
     private final class MarkView: PassThroughView {
         let circle = CALayer()
         let glyph = CALayer()
+        private let fillColor: NSColor
         /// Up and down, where the pointer was as the swipe began (`follow(pointer:)`).
         private var centerY: CGFloat
 
         static let size: CGFloat = 60
+        /// Gray 950 (#030712), the app's dark.
+        private static let nearBlack = NSColor(srgbRed: 3 / 255, green: 7 / 255, blue: 18 / 255, alpha: 1)
 
-        init(frame: NSRect, symbol: SwipeMark.Symbol, scale: CGFloat) {
+        init(frame: NSRect, symbol: SwipeMark.Symbol, scale: CGFloat, dark: Bool) {
             centerY = frame.height / 2
+            fillColor = dark ? .white : .black
             super.init(frame: frame)
             wantsLayer = true
             layer?.cornerRadius = 10
@@ -192,7 +197,7 @@ final class PageSwipe {
             }
             let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
                 .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
-                    .applying(NSImage.SymbolConfiguration(paletteColors: [.white])))
+                    .applying(NSImage.SymbolConfiguration(paletteColors: [dark ? Self.nearBlack : .white])))
             glyph.contents = image?.layerContents(forContentsScale: scale)
             glyph.contentsScale = scale
             glyph.contentsGravity = .center
@@ -214,7 +219,7 @@ final class PageSwipe {
         func show(_ mark: SwipeMark) {
             circle.position = CGPoint(x: mark.centerX, y: centerY)
             // The black and the symbol fade apart, so the symbol isn't dimmed twice.
-            circle.backgroundColor = NSColor.black.withAlphaComponent(mark.fill).cgColor
+            circle.backgroundColor = fillColor.withAlphaComponent(mark.fill).cgColor
             circle.shadowOpacity = Float(0.35 * mark.fill)
             glyph.opacity = Float(mark.glyph)
         }
@@ -394,7 +399,8 @@ final class PageSwipe {
         case .forward: .forwardArrow
         case .close: .close
         }
-        let mark = MarkView(frame: frame, symbol: symbol, scale: host.window?.backingScaleFactor ?? 2)
+        let dark = host.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let mark = MarkView(frame: frame, symbol: symbol, scale: host.window?.backingScaleFactor ?? 2, dark: dark)
         host.addSubview(mark, positioned: .above, relativeTo: kind == .forward ? stage : page)
         mark.follow(pointer: pointer)
         swipe = Swipe(kind: kind, target: target, stage: stage, picture: picture, dim: dim, edge: edge, mark: mark)
@@ -422,7 +428,7 @@ final class PageSwipe {
             movingEdge = width * (1 - progress)
         }
         var mark = SwipeMark(direction: swipe.kind == .forward ? .forward : .back, closes: swipe.kind == .close,
-                             progress: progress, commit: Self.commit, width: width, movingEdge: movingEdge,
+                             progress: progress, commit: Self.commit, movingEdge: movingEdge,
                              size: MarkView.size)
         if leaving { (mark.fill, mark.glyph) = (0, 0) }
         swipe.mark.show(mark)

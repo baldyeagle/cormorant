@@ -85,6 +85,9 @@ final class PageSwipeScript: NSObject, WKScriptMessageHandler {
               ? max + element.scrollLeft : element.scrollLeft;
             return deltaX < 0 ? position > 1 : position < max - 1;
           };
+          // Capturing, at the window, so it's heard before anything under it: a canvas that pans on a
+          // sideways scroll (d3-zoom, React Flow) cancels it and stops it there, and an answer never
+          // heard would let the swipe start anyway.
           addEventListener('wheel', event => {
             if (Math.abs(event.deltaX) <= Math.abs(event.deltaY)) return;
             const used = event.composedPath().some(node => node instanceof Element
@@ -92,7 +95,7 @@ final class PageSwipeScript: NSObject, WKScriptMessageHandler {
               || (document.scrollingElement !== null && canScroll(document.scrollingElement, event.deltaX));
             // After the whole dispatch, so the page's own listeners have had their say.
             setTimeout(() => report(used || event.defaultPrevented ? 'used' : 'unused'));
-          }, { passive: true });
+          }, { passive: true, capture: true });
           if (window !== top) return;
           const drew = () => requestAnimationFrame(() => report('drew'));
           try {
@@ -284,10 +287,11 @@ final class PageSwipe {
         }
         if event.phase == .ended || event.phase == .cancelled {
             gesture = nil
-            guard swipe != nil else { return false }
+            guard let swipe else { return false }
             let recent = current.recent.filter { event.timestamp - $0.time < 0.1 }
+            // A page busy past the wait may only now say it took the scroll: the swipe goes back.
             finish(across: current.across, speed: recent.map(\.move).reduce(0, +) / 0.1,
-                   cancelled: event.phase == .cancelled)
+                   cancelled: event.phase == .cancelled || swipe.target.script.lastUsed >= current.began)
             // The page saw the gesture begin, so it sees it end.
             return false
         }

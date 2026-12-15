@@ -260,13 +260,17 @@ struct BrowserCommands: Commands {
             .keyboardShortcut("l")
         }
         CommandGroup(after: .pasteboard) {
-            Button("Copy Link") {
-                guard let url = store.activeTab?.url else { return }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([url as NSURL])
+            Button(PageCommand.copyURL.title) {
+                store.copyActivePageLink()
                 commands.isEditingAddress = false
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
+            .disabled(store.activeTab?.url == nil)
+            Button(PageCommand.copyRawURL.title) {
+                store.copyActivePageLink(raw: true)
+                commands.isEditingAddress = false
+            }
+            .disabled(store.activeTab?.url == nil)
             Button("Paste and Go") {
                 guard let pasted = NSPasteboard.general.string(forType: .string) else { return }
                 store.submit(pasted)

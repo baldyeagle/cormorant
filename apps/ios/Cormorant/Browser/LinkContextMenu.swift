@@ -150,7 +150,7 @@ extension TabSession {
         }
         pass += [
             LinkMenuAction(title: "Copy Link", systemImage: "link") {
-                UIPasteboard.general.url = url
+                UIPasteboard.general.url = TrackingParameters.removed(from: url)
                 #if DEBUG
                 OwnPasteboardWrite.record()
                 #endif
@@ -233,7 +233,8 @@ extension TabSession {
 
     private func share(_ url: URL) {
         guard let presenter = webView.alertPresenter else { return }
-        let controller = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: [TrackingParameters.removed(from: url)],
+                                                  applicationActivities: nil)
         if let popover = controller.popoverPresentationController {
             popover.sourceView = webView
             popover.sourceRect = CGRect(x: webView.bounds.midX, y: webView.bounds.midY, width: 0, height: 0)

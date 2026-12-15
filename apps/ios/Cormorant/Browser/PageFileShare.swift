@@ -78,11 +78,11 @@ enum PageFileShare {
             case .success:
                 // From the cache when tapped: the copy may have been replaced or pruned since.
                 store.showToast(Toast(icon: .symbol("checkmark.circle"), message: "\(file.filename) is ready",
-                                      actions: [Toast.Action("Share") { present([cache.cached(file).map { $0 as Any } ?? file.url]) }]))
+                                      actions: [Toast.Action("Share") { present([cache.cached(file).map { $0 as Any } ?? TrackingParameters.removed(from: file.url)]) }]))
             case .failure:
                 // Not about the tab, which may have closed: the link is the file's.
                 store.showToast(Toast(icon: .symbol("exclamationmark.circle"), message: "Couldn't get \(file.filename)",
-                                      actions: [Toast.Action("Share Link") { present([file.url]) }]))
+                                      actions: [Toast.Action("Share Link") { present([TrackingParameters.removed(from: file.url)]) }]))
             }
         }
     }

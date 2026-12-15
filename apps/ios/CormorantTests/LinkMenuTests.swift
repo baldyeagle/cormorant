@@ -160,6 +160,21 @@ extension AppTests {
             #expect(UIPasteboard.general.url == next)
         }
 
+        /// Supercopy: the link's trackers stay behind, its content goes with it.
+        @Test func copyLinkTakesOffTrackers() async throws {
+            let server = try FixtureServer(html: Self.page)
+            let browser = try await TestBrowser()
+            defer { browser.close() }
+            try await browser.open(server.url)
+            let opener = try #require(browser.store.activeSession)
+            let next = server.url.appending(path: "next")
+            let tracked = next.appending(queryItems: [.init(name: "id", value: "1"), .init(name: "utm_source", value: "x")])
+
+            try choose("Copy Link", for: tracked, in: opener)
+            #expect(UIPasteboard.general.changeCount == OwnPasteboardWrite.changeCount, "nothing was copied")
+            #expect(UIPasteboard.general.url == next.appending(queryItems: [.init(name: "id", value: "1")]))
+        }
+
         /// `target=_blank` doesn't matter to the menu: Open Link still means this tab.
         @Test func blankTargetOpenLinkStaysInCurrentTab() async throws {
             let server = try FixtureServer(html: Self.page)

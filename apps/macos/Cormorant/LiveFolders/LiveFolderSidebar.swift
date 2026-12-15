@@ -266,15 +266,12 @@ private struct PullRequestRow: View {
         .help(inStack == nil ? "" : pullRequest.title)
         .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
         .contextMenu {
-            Button("Copy Link") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([pullRequest.url as NSURL])
-            }
+            Button("Copy Link") { context.store.copyLink(pullRequest.url) }
             Button("Copy Reference") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(LiveFolderWording.reference(pullRequest), forType: .string)
             }
-            ShareLink(item: pullRequest.url) { Text("Share") }
+            ShareLink(item: TrackingParameters.removed(from: pullRequest.url)) { Text("Share") }
             Menu("Hide from Folder") {
                 ForEach(HideDuration.allCases, id: \.self) { duration in
                     Button(duration.title) {
@@ -489,11 +486,8 @@ private struct StackHeader: View {
             Button("Open Stack Page", action: openPage).disabled(stack.url == nil)
             Button(isOpen ? "Close Stack" : "Open Stack", action: toggle)
             if let url = stack.url {
-                Button("Copy Link") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.writeObjects([url as NSURL])
-                }
-                ShareLink(item: url) { Text("Share") }
+                Button("Copy Link") { context.store.copyLink(url) }
+                ShareLink(item: TrackingParameters.removed(from: url)) { Text("Share") }
             }
         }
     }

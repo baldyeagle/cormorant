@@ -206,6 +206,7 @@ extension BrowserState {
               liveFolderTab(folderID, item: itemID) == nil else { return }
         tabs[index].liveFolderID = folderID
         tabs[index].liveFolderItemID = itemID
+        tabs[index].keptInLiveFolder = false
     }
 
     /// Lets go of the folder's rows' tabs, but for those of `keeping`'s items: each stays open as an
@@ -216,7 +217,22 @@ extension BrowserState {
             if let item = tabs[index].liveFolderItemID, items.contains(item) { continue }
             tabs[index].liveFolderID = nil
             tabs[index].liveFolderItemID = nil
+            tabs[index].keptInLiveFolder = false
         }
+    }
+
+    /// Lets go of one row's tab: it stays open as an ordinary tab.
+    public mutating func releaseLiveFolderTab(_ tabID: UUID) {
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        tabs[index].liveFolderID = nil
+        tabs[index].liveFolderItemID = nil
+        tabs[index].keptInLiveFolder = false
+    }
+
+    /// Marks a row's tab kept in its folder though its row has gone (`Tab.keptInLiveFolder`), or not.
+    public mutating func setKeptInLiveFolder(_ tabID: UUID, _ kept: Bool) {
+        guard let index = tabs.firstIndex(where: { $0.id == tabID }), tabs[index].isInLiveFolder || !kept else { return }
+        tabs[index].keptInLiveFolder = kept
     }
 
     /// Live folders stay in a Space that exists and isn't Incognito; one whose Space is gone moves to
@@ -265,6 +281,9 @@ extension BrowserState {
                 tabs[index].liveFolderID = nil
                 tabs[index].liveFolderItemID = nil
             }
+        }
+        for index in tabs.indices where tabs[index].keptInLiveFolder && !tabs[index].isInLiveFolder {
+            tabs[index].keptInLiveFolder = false
         }
     }
 }

@@ -859,9 +859,9 @@ private struct OpenLiveFolder: View {
                             .padding(.horizontal, -6)
                     }
                 }
-                if rows.isEmpty {
-                    Text(LiveFolderWording.emptyNote(liveFolders.status(folder.id),
-                                                     isRefreshing: liveFolders.refreshing.contains(folder.id)))
+                if rows.isEmpty, let note = LiveFolderWording.emptyNote(
+                    liveFolders.status(folder.id), isRefreshing: liveFolders.refreshing.contains(folder.id)) {
+                    Text(note)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)

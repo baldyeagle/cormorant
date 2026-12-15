@@ -299,7 +299,9 @@ struct LiveFolderPanel: View {
         } else {
             let rows = liveFolders.rows(folder)
             if rows.isEmpty {
-                empty
+                // None open: the folder is just open with nothing in it (its header says when it updated).
+                let status = liveFolders.status(folder.id)
+                if status.lastSuccessAt == nil && status.problem == nil { loading }
             } else {
                 ViewThatFits(in: .vertical) {
                     list(rows)
@@ -326,12 +328,11 @@ struct LiveFolderPanel: View {
         }
     }
 
-    private var empty: some View {
-        let status = liveFolders.status(folder.id)
-        let isLoading = status.lastSuccessAt == nil && status.problem == nil
-        return HStack(spacing: 10) {
-            if isLoading { ProgressView() }
-            Text(isLoading ? "Asking GitHub" : "No open pull requests.")
+    /// The first refresh, under way.
+    private var loading: some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text("Asking GitHub")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
         }

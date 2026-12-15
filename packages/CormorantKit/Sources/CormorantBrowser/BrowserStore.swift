@@ -173,6 +173,12 @@ public final class BrowserStore {
     public private(set) var sync: SyncEngine?
     /// The state's shared part as sync last saw it, to tell it what each change removed.
     @ObservationIgnored var sharedSeenBySync = BrowserState.Shared()
+    /// Each tab's `lastViewedAt` as of when it was last in front on this device (since launch): one
+    /// whose `lastViewedAt` is later was viewed on another device since (`LiveFolders`).
+    @ObservationIgnored var lastViewedHere: [UUID: Date] = [:]
+    /// The active tab as of the last `stateDidChange`: when another takes its place here, its
+    /// `lastViewedAt` (stamped on leaving) was written here.
+    @ObservationIgnored private var activeTabNoted: UUID?
     /// The tab on screen whose page another device changed while it was being looked at, and the page
     /// it stayed on: it goes to the new page once it's out of sight, unless it has gone somewhere
     /// itself by then.
@@ -999,6 +1005,13 @@ public final class BrowserStore {
     private func stampActiveTab() {
         guard let id = state.activeTabID else { return }
         state.markViewed(tabID: id)
+        noteViewedHere(id)
+    }
+
+    /// Records the tab's `lastViewedAt` as written on this device (`lastViewedHere`).
+    private func noteViewedHere(_ tabID: UUID) {
+        guard let viewed = state.tab(tabID)?.lastViewedAt else { return }
+        lastViewedHere[tabID] = max(lastViewedHere[tabID] ?? viewed, viewed)
     }
 
     private func openInboxAndPending() {
@@ -1120,6 +1133,9 @@ public final class BrowserStore {
         livePinnedOrders = state.livePinnedOrders
         followSyncOutOfSight()
         releaseSessionsOnOtherProfiles()
+        if activeTabNoted != state.activeTabID, let left = activeTabNoted { noteViewedHere(left) }
+        activeTabNoted = state.activeTabID
+        if let id = state.activeTabID { noteViewedHere(id) }
         syncActiveSession()
         pruneSessions()
         endIncognitoIfClosed()
@@ -1418,7 +1434,10 @@ public final class BrowserStore {
         let navigated = url.map { $0 != state.tabs[index].url } ?? false
         if navigated { navigatedTabIDs.insert(tabID) }
         state.update(tabID: tabID, url: url ?? state.tabs[index].url, title: title)
-        if tabID == state.activeTabID { state.markViewed(tabID: tabID) }
+        if tabID == state.activeTabID {
+            state.markViewed(tabID: tabID)
+            noteViewedHere(tabID)
+        }
         scheduleSave()
         // The debounced save writes the tab's history after it. None is coming when the scene isn't
         // active (a link that became a download can put the address back then), or for a change the

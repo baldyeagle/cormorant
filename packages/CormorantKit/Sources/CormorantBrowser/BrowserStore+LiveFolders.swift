@@ -47,6 +47,30 @@ extension BrowserStore {
         changeState { $0.unhide(pullRequestID, inLiveFolder: id) }
     }
 
+    /// What becomes of a live folder's gone rows' tabs (`LiveFolders`).
+    struct LiveFolderTabChange {
+        /// Archived, as an archived tab is, not kept for Reopen Closed Tab.
+        var closing: [UUID] = []
+        /// In front: kept in the folder until closed (`Tab.keptInLiveFolder`).
+        var keeping: [UUID] = []
+        /// Their rows listed again: the rows' tabs, kept no more.
+        var unkeeping: [UUID] = []
+        /// Ordinary tabs again.
+        var releasing: [UUID] = []
+
+        var isEmpty: Bool { closing.isEmpty && keeping.isEmpty && unkeeping.isEmpty && releasing.isEmpty }
+    }
+
+    func changeLiveFolderTabs(_ change: LiveFolderTabChange) {
+        guard !change.isEmpty else { return }
+        changeState { state in
+            for tabID in change.closing { state.archive(tabID: tabID) }
+            for tabID in change.keeping { state.setKeptInLiveFolder(tabID, true) }
+            for tabID in change.unkeeping { state.setKeptInLiveFolder(tabID, false) }
+            for tabID in change.releasing { state.releaseLiveFolderTab(tabID) }
+        }
+    }
+
     func pruneHidden(inLiveFolder id: UUID, stillHidden: (HiddenPullRequest) -> Bool) {
         guard let folder = state.liveFolder(id), !folder.hidden.allSatisfy(stillHidden) else { return }
         changeState { $0.pruneHidden(inLiveFolder: id, stillHidden: stillHidden) }

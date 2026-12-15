@@ -81,7 +81,10 @@ public nonisolated struct LiveFolderStack: Hashable, Identifiable, Sendable {
     /// What a tab opened on the stack's page is kept by in its folder, as a row's tab is by its pull request's ID.
     public var id: String { Self.itemID(repository: repository, number: number) }
 
-    public static func itemID(repository: String, number: Int) -> String { "stack:\(repository)#\(number)" }
+    public static func itemID(repository: String, number: Int) -> String { "\(itemIDPrefix)\(repository)#\(number)" }
+
+    /// What every stack's `id` starts with.
+    public static let itemIDPrefix = "stack:"
 
     /// The defaults key for whether the group is closed in `folderID`. Letters, digits and "_" only:
     /// SwiftUI's `AppStorage` watches a key through key-value observing, which a "." or "/" in it breaks.

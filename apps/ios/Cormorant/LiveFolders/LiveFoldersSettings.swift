@@ -491,7 +491,7 @@ struct LiveFolderShowsSettings: View {
                     Spacer()
                     if status.lastSuccessAt != nil {
                         // What the folder shows: hidden ones aren't counted.
-                        Text(LiveFolderWording.total(liveFolders.rows(folder).count { !$0.isMerged }))
+                        Text(LiveFolderWording.total(liveFolders.listedRows(folder).count { !$0.isMerged }))
                             .monospacedDigit()
                             .accessibilityIdentifier("LiveFolderTotal")
                     }

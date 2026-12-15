@@ -327,9 +327,9 @@ struct CommandBar: View {
                 let pullRequests = liveFolders.isSignedIn ? liveFolders.rows(folder) : []
                 if !liveFolders.isSignedIn {
                     rows.append(.liveFolderNote(folder, "Sign In to GitHub", signIn: true))
-                } else if pullRequests.isEmpty {
-                    rows.append(.liveFolderNote(folder, LiveFolderWording.emptyNote(
-                        liveFolders.status(folder.id), isRefreshing: liveFolders.refreshing.contains(folder.id)), signIn: false))
+                } else if pullRequests.isEmpty, let note = LiveFolderWording.emptyNote(
+                    liveFolders.status(folder.id), isRefreshing: liveFolders.refreshing.contains(folder.id)) {
+                    rows.append(.liveFolderNote(folder, note, signIn: false))
                 }
                 for item in LiveFolderItem.items(pullRequests) {
                     switch item {

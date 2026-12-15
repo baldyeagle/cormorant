@@ -84,6 +84,15 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
     /// `LiveFolders.swift`.
     public var liveFolderID: UUID?
     public var liveFolderItemID: String?
+    /// A live folder's row's tab that was in front when its row went: it stays in the folder, drawn as
+    /// the row last looked, until it's closed, and no device closes it for its row going. Syncs, as
+    /// which tab is in front doesn't.
+    public var keptInLiveFolder: Bool {
+        get { liveFolderKept == true }
+        set { liveFolderKept = newValue ? true : nil }
+    }
+    /// `keptInLiveFolder`, stored (and written) only when set.
+    private var liveFolderKept: Bool?
     /// The split it's a pane of (see `Splits.swift`). Nil when in none.
     public var splitID: UUID?
 
@@ -102,6 +111,7 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
         folderID: UUID? = nil,
         liveFolderID: UUID? = nil,
         liveFolderItemID: String? = nil,
+        keptInLiveFolder: Bool = false,
         splitID: UUID? = nil
     ) {
         self.id = id
@@ -118,6 +128,7 @@ public struct Tab: Identifiable, Hashable, Codable, Sendable {
         self.folderID = folderID
         self.liveFolderID = liveFolderID
         self.liveFolderItemID = liveFolderItemID
+        self.liveFolderKept = keptInLiveFolder ? true : nil
         self.splitID = splitID
     }
 
@@ -221,6 +232,7 @@ extension Tab {
             folderID: try? container.decodeIfPresent(UUID.self, forKey: .folderID),
             liveFolderID: try? container.decodeIfPresent(UUID.self, forKey: .liveFolderID),
             liveFolderItemID: try? container.decodeIfPresent(String.self, forKey: .liveFolderItemID),
+            keptInLiveFolder: (try? container.decodeIfPresent(Bool.self, forKey: .liveFolderKept)) == true,
             splitID: try? container.decodeIfPresent(UUID.self, forKey: .splitID)
         )
     }

@@ -169,10 +169,10 @@ private struct LiveFolderContents: View {
                     StackGroup(stack: stack, folder: folder, context: context)
                 }
             }
-            if rows.isEmpty {
-                let note = if status.lastSuccessAt == nil, liveFolders.refreshing.contains(folder.id) { "Loading" }
-                    else if status.lastSuccessAt != nil { "No open pull requests" }
-                    else { status.problem.map { $0.explanation() } ?? "Loading" }
+            // None open once GitHub has answered: the folder is just open with nothing under it.
+            if rows.isEmpty, status.lastSuccessAt == nil {
+                let note = liveFolders.refreshing.contains(folder.id) ? "Loading"
+                    : status.problem.map { $0.explanation() } ?? "Loading"
                 if status.problem != .signInExpired {
                     Text(note)
                         .font(.system(size: 12))

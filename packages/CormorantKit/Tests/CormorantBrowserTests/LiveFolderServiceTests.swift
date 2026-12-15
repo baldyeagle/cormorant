@@ -383,11 +383,16 @@ struct LiveFolderServiceTests {
         #expect(rig.store.state.activeTabID == first)
         #expect(!rig.store.listedTabs.contains { $0.id == first }, "shown as its row")
 
-        // Hidden: its row isn't drawn, so its tab is listed, still the row's for when it's back.
+        // Hidden here while it's in front: kept in the folder, drawn as its row, never listed.
+        let current = { try #require(rig.store.state.liveFolder(folder.id)) }
         let pr = try #require(rig.folders.status(folder.id).pullRequests.first)
         rig.folders.hide(pr, in: folder.id, for: .oneHour)
-        #expect(rig.store.listedTabs.contains { $0.id == first })
+        #expect(rig.store.state.tab(first)?.keptInLiveFolder == true)
+        #expect(try rig.folders.rows(current()).map(\.id) == ["PR_a"])
+        #expect(!rig.store.listedTabs.contains { $0.id == first })
+        // Back: the row's tab again, kept no more.
         rig.folders.unhide(pr.id, in: folder.id)
+        #expect(rig.store.state.tab(first)?.keptInLiveFolder == false)
         #expect(!rig.store.listedTabs.contains { $0.id == first })
 
         // The GitHub switch off on this device: no rows here, every tab listed.
@@ -395,19 +400,156 @@ struct LiveFolderServiceTests {
         #expect(rig.store.listedTabs.contains { $0.id == first })
         rig.store.set(Settings.gitHubLiveFolders, to: nil, at: .device)
 
-        // Merged: a refresh without it lists its tab; it stays the row's in case it was a miss.
+        // Gone from the answers while in front: kept at once (so no other device closes it), drawn as it
+        // last looked, never listed.
         rig.github.answerGraphQL(answer(mine: []))
         rig.advance(120)
         await rig.folders.refresh(folder.id, force: true)
-        #expect(rig.store.listedTabs.contains { $0.id == first })
-        #expect(rig.store.state.tab(first)?.isInLiveFolder == true)
+        #expect(try rig.folders.rows(current()).map(\.id) == ["PR_a"])
+        #expect(!rig.store.listedTabs.contains { $0.id == first })
+        #expect(rig.store.state.tab(first)?.keptInLiveFolder == true)
 
         // Signed out: listed.
         rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
         await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.tab(first)?.keptInLiveFolder == false)
         #expect(!rig.store.listedTabs.contains { $0.id == first })
         rig.folders.signOut()
         #expect(rig.store.listedTabs.contains { $0.id == first })
+    }
+
+    @Test func aRowHiddenElsewhereOrBeforeThisBuildClosesItsTabOnlyAfterTheGrace() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a"), pullRequest("PR_b", number: 2)]))
+        await rig.folders.refresh(folder.id, force: true)
+        let tabB = try #require(rig.store.openLiveFolderItem(URL(string: "https://github.com/octo/app/pull/2")!,
+                                                             item: "PR_b", inLiveFolder: folder.id))
+        _ = try #require(rig.store.openLiveFolderItem(URL(string: "https://github.com/octo/app/pull/1")!,
+                                                      item: "PR_a", inLiveFolder: folder.id))
+        // Hidden a while ago, as the state says (another device, or a build that left its tab listed):
+        // its hiddenAt alone would be past the grace.
+        let rowB = try #require(rig.folders.status(folder.id).pullRequests.first { $0.id == "PR_b" })
+        rig.store.hide(HiddenPullRequest(id: "PR_b", until: nil, headCommit: rowB.headCommit, lastReviewAt: nil,
+                                         wasWaitingOnMyReview: false, hiddenAt: rig.clock.now.addingTimeInterval(-LiveFolders.goneRowGrace)),
+                       inLiveFolder: folder.id)
+
+        rig.advance(120)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a"), pullRequest("PR_b", number: 2)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.tab(tabB) != nil, "timed from now, not from when it was hidden")
+        #expect(!rig.store.listedTabs.contains { $0.id == tabB }, "drawn as its row meanwhile")
+        rig.advance(LiveFolders.goneRowGrace)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a"), pullRequest("PR_b", number: 2)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.tab(tabB) == nil)
+    }
+
+    @Test func aTabLeftHereCountsAsLastViewedHere() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let first = try #require(rig.store.openLink(URL(string: "https://example.com/1")!, inBackground: false,
+                                                    inSpace: nil, from: nil, handoff: nil))
+        _ = try #require(rig.store.openLink(URL(string: "https://example.com/2")!, inBackground: false,
+                                            inSpace: nil, from: nil, handoff: nil))
+        rig.store.activate(first)
+        let second = try #require(rig.store.state.tabs.first { $0.url?.path() == "/2" })
+        #expect(rig.store.lastViewedHere[second.id] == second.lastViewedAt, "stamped on leaving, here")
+        #expect(rig.store.lastViewedHere[first] == rig.store.state.tab(first)?.lastViewedAt)
+    }
+
+    @Test func withSyncOnATabViewedOnAnotherDeviceClosesOnlyOnceUnviewedAWhile() {
+        let now = Date(timeIntervalSince1970: 1_796_150_000)
+        let viewed = now.addingTimeInterval(-60)
+        #expect(LiveFolders.mayClose(lastViewedAt: viewed, viewedHere: nil, syncing: false, now: now), "no sync: no other device")
+        #expect(LiveFolders.mayClose(lastViewedAt: viewed, viewedHere: viewed, syncing: true, now: now), "last viewed here")
+        #expect(!LiveFolders.mayClose(lastViewedAt: viewed, viewedHere: viewed.addingTimeInterval(-600), syncing: true, now: now),
+                "viewed elsewhere since: maybe in front there")
+        #expect(!LiveFolders.mayClose(lastViewedAt: viewed, viewedHere: nil, syncing: true, now: now))
+        #expect(LiveFolders.mayClose(lastViewedAt: viewed, viewedHere: nil, syncing: true,
+                                     now: viewed.addingTimeInterval(LiveFolders.viewedElsewhereGuard)))
+    }
+
+    @Test func aGoneRowsTabClosesAfterAWhileButTheOneInFrontIsKeptUntilItsClosed() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let current = { try #require(rig.store.state.liveFolder(folder.id)) }
+        let all = [pullRequest("PR_a"), pullRequest("PR_b", number: 2), pullRequest("PR_c", number: 3),
+                   pullRequest("PR_d", number: 4)]
+        rig.github.answerGraphQL(answer(mine: all))
+        await rig.folders.refresh(folder.id, force: true)
+        let page = { (number: Int) in URL(string: "https://github.com/octo/app/pull/\(number)")! }
+        let tabB = try #require(rig.store.openLiveFolderItem(page(2), item: "PR_b", inLiveFolder: folder.id))
+        let tabC = try #require(rig.store.openLiveFolderItem(page(3), item: "PR_c", inLiveFolder: folder.id))
+        let tabD = try #require(rig.store.openLiveFolderItem(page(4), item: "PR_d", inLiveFolder: folder.id))
+        let tabA = try #require(rig.store.openLiveFolderItem(page(1), item: "PR_a", inLiveFolder: folder.id))
+        #expect(rig.store.state.activeTabID == tabA)
+        let reopenable = rig.store.state.closedTabs.count
+        let listed = { Set(rig.store.listedTabs.map(\.id)).intersection([tabA, tabB, tabC, tabD]) }
+
+        // Answers that miss some of the filters' pull requests close nothing, however long; the rows
+        // they left out stay drawn, for their tabs.
+        let incomplete = ScriptedGitHub.Answer.body("""
+            {"data":{"viewer":{"login":"octocat"},"rateLimit":{"remaining":4000,"resetAt":"2026-12-01T20:00:00Z"},\
+            "s0":{"issueCount":1,"nodes":[]},"s1":{"issueCount":0,"nodes":[]}}}
+            """)
+        for _ in 0..<2 {
+            rig.advance(LiveFolders.goneRowGrace)
+            rig.github.answerGraphQL(incomplete)
+            await rig.folders.refresh(folder.id, force: true)
+        }
+        #expect([tabA, tabB, tabC, tabD].allSatisfy { rig.store.state.tab($0) != nil })
+        #expect(try rig.folders.rows(current()).count == 4)
+        #expect(listed().isEmpty)
+
+        // Complete answers with only D: the others are timed from now. C comes back meanwhile (a miss).
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_d", number: 4)]))
+        await rig.folders.refresh(folder.id, force: true)
+        rig.advance(LiveFolders.goneRowGrace / 2)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_c", number: 3), pullRequest("PR_d", number: 4)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect([tabA, tabB, tabC, tabD].allSatisfy { rig.store.state.tab($0) != nil })
+        #expect(listed().isEmpty)
+
+        // Past the grace: B's tab closes (archived, not one to reopen); A's, in front, is kept. C was
+        // gone only since the last answer: it stays a while yet.
+        rig.advance(LiveFolders.goneRowGrace / 2)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_d", number: 4)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.tab(tabB) == nil)
+        #expect(rig.store.state.archived.contains { $0.url == page(2) })
+        #expect(rig.store.state.closedTabs.count == reopenable)
+        #expect(rig.store.state.tab(tabA)?.keptInLiveFolder == true)
+        #expect(rig.store.state.tab(tabC) != nil)
+        #expect(try rig.folders.rows(current()).map(\.id).sorted() == ["PR_a", "PR_c", "PR_d"])
+        #expect(listed().isEmpty)
+
+        // Another tab in front now: A, kept, stays (as it would where it's in front on another device);
+        // C's time is up.
+        let other = try #require(rig.store.openLink(URL(string: "https://example.com/")!, inBackground: false,
+                                                    inSpace: nil, from: nil, handoff: nil))
+        #expect(rig.store.state.activeTabID == other)
+        rig.advance(LiveFolders.goneRowGrace)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_d", number: 4)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.tab(tabC) == nil)
+        #expect(rig.store.state.tab(tabA) != nil)
+        #expect(try rig.folders.rows(current()).map(\.id).sorted() == ["PR_a", "PR_d"])
+
+        // A kept row is drawn after a relaunch, from the folder's cache.
+        await rig.folders.cacheWritten()
+        rig.folders = rig.make()
+        #expect(try rig.folders.rows(current()).map(\.id).sorted() == ["PR_a", "PR_d"])
+        #expect(listed().isEmpty)
+
+        // Hiding D here, not in front, closes its tab at once. Closing A's takes its row away.
+        let rowD = try #require(rig.folders.rows(current()).first { $0.id == "PR_d" })
+        rig.folders.hide(rowD, in: folder.id, for: .oneHour)
+        #expect(rig.store.state.tab(tabD) == nil)
+        rig.store.close(tabA)
+        #expect(try rig.folders.rows(current()).isEmpty)
     }
 
     @Test func aNewTabListsTheSpacesLiveFolderAndNotItsRowsTabsAgain() async throws {

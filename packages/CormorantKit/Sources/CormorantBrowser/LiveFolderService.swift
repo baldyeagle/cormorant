@@ -1,5 +1,6 @@
 import CormorantCore
 import CormorantLiveFolders
+import CormorantSync
 import Foundation
 import Observation
 import OSLog
@@ -15,6 +16,15 @@ import OSLog
 // panel is open); and when the app becomes active, the Mac wakes, or a folder comes on screen, if the
 // list is over a minute old. Never while GitHub's allowance is nearly spent, until it resets. A failed
 // refresh keeps the last list.
+//
+// A row's tab is drawn as its row, not among the tabs. When the row goes (merged past its hour, closed,
+// out of the folder's filters, hidden), its tab stays drawn in the folder as the row last looked, and
+// closes, as in Arc (archived, not kept for Reopen Closed Tab), once the row has been gone a while
+// (`goneRowGrace`) as this device has seen it, in answers that hold everything the filters match: a
+// search's miss or a filter turned off and on closes nothing. The tab in front in the folder's Space
+// is kept as soon as its row is gone (`Tab.keptInLiveFolder`, which syncs, so no device closes it), in
+// the folder until it's closed. With sync on, a tab viewed on another device since it was here (whose
+// row may be in front there) is only closed once it's gone unviewed `viewedElsewhereGuard`.
 //
 // Tabs on a GitHub pull request show how its checks stand (a dot on the favicon): from the live
 // folder's row when it holds that pull request, else from a lookup that rides along in the folder's
@@ -157,12 +167,27 @@ public final class LiveFolders {
     /// Hidden pull requests the last complete answer didn't have, by folder: a second such answer
     /// lets their hides go.
     @ObservationIgnored private var missing: [UUID: Set<String>] = [:]
+    /// By folder: rows gone from its list whose tab is still open, as they last looked. The folder
+    /// draws those tabs as these rows (`rows(_:)`).
+    private var departed: [UUID: [GitHubPullRequest]] = [:]
+    /// By folder: when each row (or stack's group) first went, as a complete answer missed it or a
+    /// hide here hid it (`goneRowGrace`). In the cache, so a relaunch doesn't start the wait again.
+    @ObservationIgnored private var goneSince: [UUID: [String: Date]] = [:]
+    /// Gone rows' tabs seen kept (`Tab.keptInLiveFolder`) here, since launch.
+    @ObservationIgnored private var keptSeen = Set<UUID>()
 
     /// Below this many points left, refreshing waits for the allowance to reset.
     static let reserve = 500
 
     /// How long a merged pull request stays in its folder, marked merged, before it leaves.
     public static let mergedRowLifetime: TimeInterval = 60 * 60
+    /// How long a row has to have been gone (missed by complete answers, or hidden) before its tab
+    /// closes: long enough for a search's miss to be found again, a filter turned back on, and the
+    /// device the tab is in front on to have kept it.
+    public static let goneRowGrace: TimeInterval = 10 * 60
+    /// With sync on: a gone row's tab viewed on another device since this one is closed here only once
+    /// it's been this long unviewed (it may be in front there, where it's kept once that device knows).
+    public static let viewedElsewhereGuard: TimeInterval = 60 * 60
 
     public init(store: BrowserStore, tokens: any GitHubTokenStore = KeychainGitHubTokenStore(),
                 transport: any HTTPTransport = URLSessionTransport(), cacheURL: URL? = LiveFolders.defaultCacheURL,
@@ -203,25 +228,54 @@ public final class LiveFolders {
         guard isSignedIn else { return [] }
         var shown = Set<UUID>()
         for folder in store.state.liveFolders where isEnabled(folder) {
-            for item in LiveFolderItem.items(rows(folder)) {
-                let itemIDs = switch item {
-                case .pullRequest(let pullRequest): [pullRequest.id]
-                case .stack(let stack): [stack.id] + stack.pullRequests.map(\.id)
-                }
-                for itemID in itemIDs {
-                    if let tab = store.state.liveFolderTab(folder.id, item: itemID) { shown.insert(tab.id) }
-                }
+            for itemID in Self.itemIDs(rows(folder)) {
+                if let tab = store.state.liveFolderTab(folder.id, item: itemID) { shown.insert(tab.id) }
             }
         }
         return shown
+    }
+
+    /// The items a tab can be the row's for among `rows`: each pull request, and each stack's group.
+    static func itemIDs(_ rows: [GitHubPullRequest]) -> Set<String> {
+        Set(LiveFolderItem.items(rows).flatMap { item in
+            switch item {
+            case .pullRequest(let pullRequest): [pullRequest.id]
+            case .stack(let stack): [stack.id] + stack.pullRequests.map(\.id)
+            }
+        })
     }
 
     /// What the folder lists: its rows, with stacks drawn as groups (`LiveFolderItem.items`).
     public func items(_ folder: LiveFolder) -> [LiveFolderItem] { LiveFolderItem.items(rows(folder)) }
 
     /// The pull requests the folder shows: the last good list, less the hidden ones and those merged
-    /// over `mergedRowLifetime` ago.
+    /// over `mergedRowLifetime` ago; and, as they last looked, those gone from it whose tab is open.
     public func rows(_ folder: LiveFolder) -> [GitHubPullRequest] {
+        let listed = listedRows(folder)
+        let gone = goneRows(folder, listed: listed)
+        guard !gone.isEmpty else { return listed }
+        return (listed + gone).sorted { ($0.updatedAt, $0.id) > ($1.updatedAt, $1.id) }
+    }
+
+    /// The folder's gone rows whose tab is open: as the last list had them, else as they were when they
+    /// left it. Each alone, not in a stack's group (whose others may be gone). A tab whose row this
+    /// device never listed isn't one: it's listed among the tabs.
+    private func goneRows(_ folder: LiveFolder, listed: [GitHubPullRequest]) -> [GitHubPullRequest] {
+        let listedIDs = Self.itemIDs(listed)
+        let open = store.state.tabs.compactMap { tab in
+            tab.liveFolderID == folder.id ? tab.liveFolderItemID.flatMap { listedIDs.contains($0) ? nil : $0 } : nil
+        }
+        guard !open.isEmpty else { return [] }
+        let known = Dictionary((status(folder.id).pullRequests + (departed[folder.id] ?? [])).map { ($0.id, $0) }) { first, _ in first }
+        return open.compactMap { item in
+            guard var row = known[item] else { return nil }
+            row.stack = nil
+            return row
+        }
+    }
+
+    /// The rows from the folder's list: `rows(_:)` less the gone ones (Settings' count of what it holds).
+    public func listedRows(_ folder: LiveFolder) -> [GitHubPullRequest] {
         let now = now()
         return status(folder.id).pullRequests.filter { pullRequest in
             Self.isRecent(pullRequest, now: now)
@@ -341,10 +395,13 @@ public final class LiveFolders {
                                      lastReviewAt: pullRequest.lastReviewAt,
                                      wasWaitingOnMyReview: pullRequest.isWaitingOnMyReview, hiddenAt: now),
                    inLiveFolder: folderID)
+        // Hidden here, by hand: its tab goes now (or, in front, is kept).
+        settleTabs(folderID, hiddenHere: pullRequest.id)
     }
 
     public func unhide(_ pullRequestID: String, in folderID: UUID) {
         store.unhide(pullRequestID, inLiveFolder: folderID)
+        settleTabs(folderID)
     }
 
     // MARK: Signing in
@@ -394,6 +451,9 @@ public final class LiveFolders {
         login = nil
         installations = []
         statuses = [:]
+        departed = [:]
+        goneSince = [:]
+        keptSeen = []
         forgetTabChecks()
         saveCache()
     }
@@ -576,6 +636,12 @@ public final class LiveFolders {
             return
         }
         let rowsBefore = store.state.liveFolders.filter(isEnabled).flatMap { self.status($0.id).pullRequests }
+        let listBefore = status.pullRequests
+        let leftOutSingleSignOnBefore = status.hidesSingleSignOnOrganizations
+        var complete = false
+        // Complete enough to time gone rows: also an answer that leaves out only an organization that
+        // wants single sign-on, as the last one did (else that folder's tabs would never close).
+        var completeForGoneRows = false
         if let results = answer {
             if let login = results.login { self.login = login }
             status.pullRequests = Self.rows(after: results, before: status.pullRequests,
@@ -595,11 +661,18 @@ public final class LiveFolders {
                 holdUntil = GitHubClient.clamped(rateLimit.resetAt, now: self.now())
             }
             // Only an answer that holds everything the filters match can say a hidden pull request is gone.
-            let complete = !filters.searches.isEmpty && status.incomplete.isEmpty && results.skipped == 0
+            complete = !filters.searches.isEmpty && status.incomplete.isEmpty && results.skipped == 0
                 && !results.hidesSingleSignOnOrganizations
+            completeForGoneRows = complete || filters.searches.isEmpty
+                || (status.incomplete.isEmpty && results.skipped == 0 && leftOutSingleSignOnBefore)
             pruneHidden(folderID, found: status.pullRequests, complete: complete)
         }
         statuses[folderID] = status
+        if answer != nil {
+            // A folder with no filters holds nothing: every row is gone, as surely as a complete answer says.
+            noteGoneRows(current, before: listBefore, complete: completeForGoneRows)
+            settleTabs(folderID)
+        }
         if let results = answer, let lookups {
             unanswerable.formUnion(Set(lookups).subtracting(results.lookedUp))
             tabChecks = GitHubTabChecks.afterRefresh(
@@ -613,6 +686,103 @@ public final class LiveFolders {
         }
         saveCache()
         restartTimer()
+    }
+
+    /// After an answer: rows that left the list (any answer) are kept as they last looked, for their tabs
+    /// (`departed`); and the items of the folder's open tabs (rows, stacks' groups) it doesn't draw from
+    /// its list after a complete answer (gone from it, hidden, merged over an hour ago) are timed from
+    /// when it first didn't (`goneSince`). One drawn from the list again is neither.
+    private func noteGoneRows(_ folder: LiveFolder, before: [GitHubPullRequest], complete: Bool) {
+        let folderID = folder.id
+        let now = now()
+        let after = status(folderID).pullRequests
+        let listed = Set(after.map(\.id))
+        var departed = (self.departed[folderID] ?? []).filter { !listed.contains($0.id) }
+        for row in before where !listed.contains(row.id) {
+            departed.removeAll { $0.id == row.id }
+            departed.append(row)
+        }
+        let listedItems = Self.itemIDs(listedRows(folder))
+        var since = (goneSince[folderID] ?? [:]).filter { !listedItems.contains($0.key) }
+        if complete {
+            let open = Set(store.state.tabs.compactMap { $0.liveFolderID == folderID ? $0.liveFolderItemID : nil })
+            for item in open.subtracting(listedItems) where since[item] == nil { since[item] = now }
+        }
+        // Only when it changed: the folder's views redraw on it.
+        let kept = departed.isEmpty ? nil : departed
+        if self.departed[folderID] != kept { self.departed[folderID] = kept }
+        goneSince[folderID] = since.isEmpty ? nil : since
+    }
+
+    /// The folder's gone rows' tabs (`goneRows`), and its gone stacks' groups': the one in front in the
+    /// folder's Space is kept at once (`Tab.keptInLiveFolder`; a group's, which can't be drawn, is an
+    /// ordinary tab again), and a kept tab stays until it's closed. Any other closes once its row has
+    /// been gone `goneRowGrace` (missed by complete answers, or hidden, as seen here; at once when
+    /// hidden here, `hiddenHere`), archived as an archived tab is, not kept for Reopen Closed Tab. With
+    /// sync on, not one viewed on another device since it was here, until it's gone unviewed
+    /// `viewedElsewhereGuard`. A tab whose row is listed again is the row's, kept no more. Then what's
+    /// kept of gone rows is only what an open tab still needs.
+    private func settleTabs(_ folderID: UUID, hiddenHere: String? = nil) {
+        defer { saveCache() }
+        guard isSignedIn, let folder = store.state.liveFolder(folderID), isEnabled(folder) else { return }
+        let now = now()
+        let listed = listedRows(folder)
+        let listedIDs = Self.itemIDs(listed)
+        let gone = Set(goneRows(folder, listed: listed).map(\.id))
+        let front = folder.spaceID == store.state.activeSpaceID ? store.state.activeTabID
+            : store.state.tabToShow(inSpace: folder.spaceID)
+        let known = Dictionary(status(folderID).pullRequests.map { ($0.id, $0) }) { first, _ in first }
+        let syncing = store.sync?.isOn == true
+        var since = goneSince[folderID] ?? [:]
+        var change = BrowserStore.LiveFolderTabChange()
+        for tab in store.state.tabs where tab.liveFolderID == folderID {
+            guard let item = tab.liveFolderItemID else { continue }
+            if listedIDs.contains(item) {
+                if tab.keptInLiveFolder { change.unkeeping.append(tab.id) }
+                continue
+            }
+            if tab.keptInLiveFolder {
+                keptSeen.insert(tab.id)
+                continue
+            }
+            // Kept, then let go elsewhere (its row listed there a moment): its wait starts again here.
+            if keptSeen.remove(tab.id) != nil { since[item] = now }
+            let isStack = item.hasPrefix(LiveFolderStack.itemIDPrefix)
+            // A row this device never listed: its tab is an ordinary one here, left alone. A stack's
+            // group only once a complete answer here hasn't had it.
+            guard isStack ? since[item] != nil : gone.contains(item) else { continue }
+            // Hidden: timed from when this device first saw it hidden (a hide from before this build
+            // too), or now when hidden here.
+            let isHidden = folder.hidden.contains { hidden in
+                hidden.id == item && known[item].map { Self.hides(hidden, $0, now: now) } == true
+            }
+            if isHidden, since[item] == nil { since[item] = now }
+            if tab.id == front {
+                if isStack { change.releasing.append(tab.id) } else { change.keeping.append(tab.id) }
+                continue
+            }
+            let goneFor = since[item].map { now.timeIntervalSince($0) } ?? 0
+            guard item == hiddenHere || goneFor >= Self.goneRowGrace else { continue }
+            guard Self.mayClose(lastViewedAt: tab.lastViewedAt, viewedHere: store.lastViewedHere[tab.id],
+                                syncing: syncing, now: now) else { continue }
+            change.closing.append(tab.id)
+        }
+        goneSince[folderID] = since.isEmpty ? nil : since
+        store.changeLiveFolderTabs(change)
+        // Only rows an open tab is still on.
+        let open = Set(store.state.tabs.compactMap { $0.liveFolderID == folderID ? $0.liveFolderItemID : nil })
+        let stillNeeded = departed[folderID]?.filter { open.contains($0.id) }
+        if departed[folderID] != stillNeeded { departed[folderID] = stillNeeded?.isEmpty == true ? nil : stillNeeded }
+        goneSince[folderID] = goneSince[folderID]?.filter { open.contains($0.key) }
+    }
+
+    /// Whether a gone row's tab, not in front here, may close here: always without sync; with it, when it
+    /// was last viewed here (`viewedHere`, its `lastViewedAt` then, is as late), else once it's gone
+    /// unviewed `viewedElsewhereGuard` (it may be in front on the device that viewed it).
+    static func mayClose(lastViewedAt: Date, viewedHere: Date?, syncing: Bool, now: Date) -> Bool {
+        guard syncing else { return true }
+        if let viewedHere, viewedHere >= lastViewedAt { return true }
+        return now.timeIntervalSince(lastViewedAt) >= viewedElsewhereGuard
     }
 
     /// Drops hides past their time or ended by new activity; and, after two complete answers in a row
@@ -681,6 +851,8 @@ public final class LiveFolders {
         var statuses: [UUID: LiveFolderStatus]
         var tabChecks: [GitHubPullRequestReference: GitHubPullRequest.Checks]?
         var tabMerged: Set<GitHubPullRequestReference>?
+        var departed: [UUID: [GitHubPullRequest]]?
+        var goneSince: [UUID: [String: Date]]?
     }
 
     private func loadCache() {
@@ -691,13 +863,17 @@ public final class LiveFolders {
         statuses = cache.statuses
         tabChecks = cache.tabChecks ?? [:]
         tabMerged = cache.tabMerged ?? []
+        departed = cache.departed ?? [:]
+        goneSince = cache.goneSince ?? [:]
     }
 
     private func saveCache() {
         guard let cacheURL else { return }
         let liveIDs = Set(store.state.liveFolders.map(\.id))
         let cache = Cache(login: login, installations: installations, statuses: statuses.filter { liveIDs.contains($0.key) },
-                          tabChecks: tabChecks, tabMerged: tabMerged)
+                          tabChecks: tabChecks, tabMerged: tabMerged,
+                          departed: departed.filter { liveIDs.contains($0.key) },
+                          goneSince: goneSince.filter { liveIDs.contains($0.key) })
         guard let data = try? JSONEncoder().encode(cache) else { return }
         let previous = cacheWrite
         cacheWrite = Task.detached(priority: .utility) {

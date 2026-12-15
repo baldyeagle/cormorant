@@ -6,7 +6,7 @@ import Foundation
 // MARK: - A pretend GitHub, for UI tests and screenshots (debug builds only)
 //
 // Answers GitHub's endpoints with the approved mockup's pull requests: one of each status (waiting on
-// my review, stacked with checks running, changes requested with checks failed, a Dependabot one
+// my review, a stack of two (checks running on one), changes requested with checks failed, a Dependabot one
 // approved, a draft), signed in as octocat, installed on octocat and octo-org. Sign-in succeeds at once.
 // A pull request looked up for a tab (`c0`, `c1`, …) has checks running, failed or passed by its
 // number (`tabChecks`); `tabPullRequests` are real ones whose tabs show each.
@@ -18,6 +18,11 @@ public final class DemoGitHubTransport: HTTPTransport {
         let url = request.url!
         let body: String = switch url {
         case GitHubClient.endpoint: Self.graphQL(request)
+        // #66 and #69 are the top two of a stack of three, built on main (the one under them merged,
+        // so closed, still in the stack): the folder draws them as one group.
+        case GitHubClient.stacksURL("octocat/cormorant"):
+            #"[{"number":70,"open":true,"base":{"ref":"main"},"pull_requests":[{"number":65,"state":"closed","merged_at":"2026-12-01T09:00:00Z","head":{"ref":"lf/1-model"}},{"number":66,"state":"open","head":{"ref":"lf/2-search"}},{"number":69,"state":"open","head":{"ref":"lf/3-stacks"}}]}]"#
+        case let url where url.path().hasSuffix("/stacks"): "[]"
         case GitHubClient.userURL: #"{"login":"octocat"}"#
         case GitHubClient.installationsURL:
             #"{"installations":[{"account":{"login":"octocat","type":"User"}},{"account":{"login":"octo-org","type":"Organization"}}]}"#
@@ -30,21 +35,20 @@ public final class DemoGitHubTransport: HTTPTransport {
 
     private static func pullRequest(_ number: Int, _ title: String, repo: String, author: String = "octocat",
                                     bot: Bool = false, draft: Bool = false, review: String? = nil, checks: String?,
-                                    stack: (Int, Int)? = nil, minutesAgo: Int) -> String {
+                                    minutesAgo: Int) -> String {
         let updated = Date.now.addingTimeInterval(TimeInterval(-60 * minutesAgo)).formatted(.iso8601)
-        let stackJSON = stack.map { #""stack":{"size":\#($0.1)},"stackEntry":{"position":\#($0.0)}"# }
-            ?? #""stack":null,"stackEntry":null"#
         return """
             {"__typename":"PullRequest","id":"PR_demo\(number)","number":\(number),"title":"\(title)",\
             "url":"https://github.com/\(repo)/pull/\(number)","isDraft":\(draft),"updatedAt":"\(updated)",\
             "reviewDecision":\(review.map { "\"\($0)\"" } ?? "null"),"headRefOid":"sha\(number)",\
             "repository":{"nameWithOwner":"\(repo)"},"author":{"__typename":"\(bot ? "Bot" : "User")","login":"\(author)"},\
-            "statusCheckRollup":\(checks.map { "{\"state\":\"\($0)\"}" } ?? "null"),\(stackJSON),"reviews":{"nodes":[]}}
+            "statusCheckRollup":\(checks.map { "{\"state\":\"\($0)\"}" } ?? "null"),"reviews":{"nodes":[]}}
             """
     }
 
     static let mine = [
-        pullRequest(66, "Live folders: GitHub search", repo: "octocat/cormorant", checks: "PENDING", stack: (2, 3), minutesAgo: 9),
+        pullRequest(66, "Live folders: GitHub search", repo: "octocat/cormorant", checks: "PENDING", minutesAgo: 9),
+        pullRequest(69, "Live folders: stacks as one group", repo: "octocat/cormorant", checks: "SUCCESS", minutesAgo: 5),
         pullRequest(12, "Importer for Arc sidebar", repo: "octocat/cascade", review: "CHANGES_REQUESTED", checks: "FAILURE",
                     minutesAgo: 40),
         pullRequest(68, "Split view, first pass", repo: "octocat/cormorant", draft: true, checks: "SUCCESS", minutesAgo: 90),

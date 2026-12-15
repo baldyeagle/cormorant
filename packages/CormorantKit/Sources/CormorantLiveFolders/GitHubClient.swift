@@ -1,5 +1,6 @@
 import CormorantCore
 import Foundation
+import os
 
 // MARK: - Fetching a GitHub live folder
 //
@@ -7,8 +8,10 @@ import Foundation
 // login, and the rate limit, for a few points of the hourly 5,000 (each pull request's last review is
 // a list of its own, which takes five searches from 1 point to 3; measured 2026-12-01). Checks come from the pull
 // request's own `statusCheckRollup`: reaching them through `commits` needs the app to read code
-// (Contents), which it doesn't ask for (GitHub refuses that field, checked 2026-12-01). GitHub's GraphQL API, never
-// its HTML: Arc's live folder parsed github.com's pages and broke when they changed.
+// (Contents), which it doesn't ask for (GitHub refuses that field, checked 2026-12-01). So does a pull
+// request's `stack` and `stackEntry` (FORBIDDEN, checked 2026-12-14): stacks come from the REST API's
+// stacks list, a request per repository (`stacks(in:token:)`). GitHub's GraphQL API, never its HTML:
+// Arc's live folder parsed github.com's pages and broke when they changed.
 //
 // Besides the folder's own searches, the same request asks which pull requests wait on the user's
 // review (to mark them, whichever filter found them) and, for Settings, how many a filter that's off
@@ -117,6 +120,73 @@ public struct GitHubClient: Sendable {
 
     public static let userURL = URL(string: "https://api.github.com/user")!
 
+    /// The open stacks in `repository` (`owner/name`): each of their pull requests' places, by number.
+    /// From GitHub's REST API, which the app's pull request permission reads (GraphQL's `stack` field
+    /// it doesn't). Only the first page: the newest 100 stacks, open and closed (logged when there are more).
+    /// Throws `GitHubError`, or `CancellationError`.
+    public func stacks(in repository: String, token: String) async throws -> [Int: GitHubStack] {
+        guard let url = Self.stacksURL(repository) else { return [:] }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("2026-03-10", forHTTPHeaderField: "X-GitHub-Api-Version")
+        // The folder's rows wait on it: a list that's slow to come costs its marks, not the refresh.
+        request.timeoutInterval = 10
+        let (data, response) = try await send(request, with: transport, unreachable: GitHubError.offline)
+        guard let http = response as? HTTPURLResponse else { throw GitHubError.responseChanged("Not an HTTP response") }
+        try Self.checkStatus(http, now: now())
+        if http.value(forHTTPHeaderField: "Link")?.contains(#"rel="next""#) == true {
+            log.notice("More than 100 stacks in \(repository, privacy: .public): only the newest are read")
+        }
+        return try Self.stacks(from: data)
+    }
+
+    /// `https://api.github.com/repos/owner/name/stacks?per_page=100`, or nil for a name that isn't
+    /// `owner/name` in the characters GitHub allows.
+    public static func stacksURL(_ repository: String) -> URL? {
+        let parts = repository.split(separator: "/", omittingEmptySubsequences: false)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
+        guard parts.count == 2, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".."
+            && $0.unicodeScalars.allSatisfy { $0.isASCII && allowed.contains($0) } }) else { return nil }
+        return URL(string: "https://api.github.com/repos/\(parts[0])/\(parts[1])/stacks?per_page=100")
+    }
+
+    /// An open stack's pull requests come bottom first: the first is position 1, built on the base branch.
+    static func stacks(from data: Data) throws -> [Int: GitHubStack] {
+        struct Stack: Decodable {
+            struct Base: Decodable { var ref: String? }
+            struct Head: Decodable { var ref: String? }
+            struct Member: Decodable {
+                var number: Int
+                var state: String?
+                var merged_at: String?
+                var head: Head?
+            }
+            var number: Int?
+            var open: Bool?
+            var base: Base?
+            var pull_requests: [Member]
+        }
+        guard let stacks = try? JSONDecoder().decode([Stack].self, from: data) else {
+            throw GitHubError.responseChanged("Unreadable stacks")
+        }
+        var places: [Int: GitHubStack] = [:]
+        // Newest first: should a pull request be in two open stacks, the newer says where.
+        for stack in stacks where stack.open != false {
+            let members = stack.pull_requests.map {
+                GitHubStackMember(number: $0.number, branch: $0.head?.ref, isOpen: $0.state != "closed",
+                                  isMerged: $0.merged_at != nil)
+            }
+            // One closed without merging has left the stack: it takes no place, as a group counts it.
+            let kept = stack.pull_requests.filter { $0.state != "closed" || $0.merged_at != nil }
+            for (index, member) in kept.enumerated() where places[member.number] == nil {
+                places[member.number] = GitHubStack(position: index + 1, size: kept.count,
+                                                    number: stack.number, base: stack.base?.ref, members: members)
+            }
+        }
+        return places
+    }
+
     /// At most 100 installations: more than one person has accounts and organizations.
     public static let installationsURL = URL(string: "https://api.github.com/user/installations?per_page=100")!
 
@@ -198,8 +268,6 @@ public struct GitHubClient: Sendable {
           repository { nameWithOwner }
           author { __typename login }
           statusCheckRollup { state }
-          stack { size }
-          stackEntry { position }
           reviews(last: 1) { nodes { submittedAt } }
         }
         """
@@ -261,6 +329,11 @@ public struct GitHubClient: Sendable {
             throw GitHubError.responseChanged("Unreadable response: \(error)")
         }
         let errors = envelope.errors ?? []
+        // A field GitHub refuses comes back null with an error, which reads as nothing to show: logged,
+        // so a refusal (the app lacking a permission) can be told from an empty answer.
+        if !errors.isEmpty {
+            log.notice("GitHub answered with \(errors.count) errors: \(errorSummary(errors), privacy: .public)")
+        }
         // Answered: the folder's own searches, or (when it has none) any of the counts.
         let needed = planned.indices.filter { planned[$0].use == .shown }
         let answered = (needed.isEmpty ? Array(planned.indices) : needed).filter { envelope.data?.searches[$0] != nil }
@@ -335,6 +408,35 @@ private struct Envelope: Decodable {
 private struct GraphQLError: Decodable {
     var message: String?
     var type: String?
+    /// Where in the answer it was refused, e.g. `["s0", "nodes", 3, "stack"]`: names and indexes.
+    var path: [PathItem]?
+
+    enum PathItem: Decodable {
+        case name(String), index(Int)
+        /// Never throws: it's only for the log, and mustn't cost the answer.
+        init(from decoder: any Decoder) {
+            let container = try? decoder.singleValueContainer()
+            if let index = try? container?.decode(Int.self) { self = .index(index) }
+            else { self = .name((try? container?.decode(String.self)) ?? "?") }
+        }
+    }
+}
+
+private let log = Logger(subsystem: "dev.baldyeagle.cormorant", category: "github")
+
+/// GitHub's errors, one line: each kind once (by type, message and the field refused, its indexes
+/// dropped, so a field refused for every pull request is one entry), with how many there were.
+private func errorSummary(_ errors: [GraphQLError]) -> String {
+    var order: [String] = []
+    var counts: [String: Int] = [:]
+    for error in errors {
+        let field = (error.path ?? []).compactMap { if case .name(let name) = $0 { name } else { nil } }
+            .joined(separator: ".")
+        let key = "\(error.type ?? "?") at \(field.isEmpty ? "?" : field): \(error.message ?? "")"
+        if counts[key] == nil { order.append(key) }
+        counts[key, default: 0] += 1
+    }
+    return order.map { "\(counts[$0]!)x \($0)" }.joined(separator: " | ")
 }
 
 /// `viewer`, `rateLimit`, and `s0`, `s1`, … each read on its own, so one that's missing or changed
@@ -444,8 +546,6 @@ private struct Node: Decodable {
             var login: String
         }
         struct Rollup: Decodable { var state: String? }
-        struct Stack: Decodable { var size: Int }
-        struct StackEntry: Decodable { var position: Int }
         struct Reviews: Decodable { var nodes: [Review?]? }
         struct Review: Decodable { var submittedAt: Date? }
 
@@ -464,8 +564,6 @@ private struct Node: Decodable {
         var repository: Repository
         var author: Author?
         var statusCheckRollup: Rollup?
-        var stack: Stack?
-        var stackEntry: StackEntry?
         var reviews: Reviews?
     }
 
@@ -489,9 +587,6 @@ private struct Node: Decodable {
             authorIsBot: raw.author?.__typename == "Bot", isDraft: raw.isDraft ?? false, updatedAt: raw.updatedAt,
             reviewDecision: raw.reviewDecision.flatMap(GitHubPullRequest.ReviewDecision.init(rawValue:)),
             checks: raw.statusCheckRollup?.state.flatMap(GitHubPullRequest.Checks.init(rawValue:)),
-            stack: raw.stack.flatMap { stack in
-                raw.stackEntry.flatMap { GitHubStack(position: $0.position, size: stack.size) }
-            },
             headCommit: raw.headRefOid,
             lastReviewAt: raw.reviews?.nodes?.last??.submittedAt,
             mergedAt: mergedAt

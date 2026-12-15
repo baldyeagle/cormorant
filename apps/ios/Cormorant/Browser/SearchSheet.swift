@@ -430,6 +430,7 @@ struct SearchSheet: View {
                 OpenLiveFolder(folder: folder,
                                onOpen: { openPullRequest($0, folder: folder) },
                                onOpenInTab: { openPullRequestInTab($0, folder: folder) },
+                               onOpenStack: { openStackInTab($0, folder: folder) },
                                onSettings: { showsLiveFolderSettings = true },
                                onSignIn: { showsGitHubSignIn = true })
                     .transition(.opacity)
@@ -456,6 +457,11 @@ struct SearchSheet: View {
 
     private func openPullRequestInTab(_ pullRequest: GitHubPullRequest, folder: LiveFolder) {
         guard LiveFolderOpening.openInTab(pullRequest, folder: folder, store: store) else { return }
+        onDismiss()
+    }
+
+    private func openStackInTab(_ stack: LiveFolderStack, folder: LiveFolder) {
+        guard LiveFolderOpening.openInTab(stack, folder: folder, store: store) else { return }
         onDismiss()
     }
 
@@ -826,6 +832,7 @@ private struct OpenLiveFolder: View {
     let folder: LiveFolder
     let onOpen: (GitHubPullRequest) -> Void
     let onOpenInTab: (GitHubPullRequest) -> Void
+    let onOpenStack: (LiveFolderStack) -> Void
     let onSettings: () -> Void
     let onSignIn: () -> Void
 
@@ -840,10 +847,17 @@ private struct OpenLiveFolder: View {
                     .accessibilityIdentifier("LiveFolderSignIn")
             } else {
                 let rows = liveFolders.rows(folder)
-                ForEach(rows) { pullRequest in
-                    PullRequestRow(pullRequest: pullRequest, folder: folder, onOpen: { onOpen(pullRequest) },
-                                   onOpenInTab: { onOpenInTab(pullRequest) })
-                        .padding(.horizontal, -6)
+                ForEach(LiveFolderItem.items(rows)) { item in
+                    switch item {
+                    case .pullRequest(let pullRequest):
+                        PullRequestRow(pullRequest: pullRequest, folder: folder, onOpen: { onOpen(pullRequest) },
+                                       onOpenInTab: { onOpenInTab(pullRequest) })
+                            .padding(.horizontal, -6)
+                    case .stack(let stack):
+                        StackGroup(stack: stack, folder: folder, onOpen: onOpen, onOpenInTab: onOpenInTab,
+                                   onOpenStack: { onOpenStack(stack) })
+                            .padding(.horizontal, -6)
+                    }
                 }
                 if rows.isEmpty {
                     Text(LiveFolderWording.emptyNote(liveFolders.status(folder.id),

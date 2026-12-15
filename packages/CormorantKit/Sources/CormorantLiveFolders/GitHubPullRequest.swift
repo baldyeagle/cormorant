@@ -76,14 +76,53 @@ public struct GitHubPullRequest: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
-/// A pull request's place in its stack: `position` of `size`, from 1 (the bottom, built on the base branch).
+/// A pull request's place in its stack: `position` of `size`, from 1 (the bottom, built on the base
+/// branch); and the stack itself, as GitHub's stacks list said it last.
 public struct GitHubStack: Hashable, Codable, Sendable {
     public var position: Int
     public var size: Int
+    /// GitHub's number for the stack, in its repository: its page is
+    /// `github.com/<owner>/<name>/stack/<number>`. Nil from a list kept before it was read.
+    public var number: Int?
+    /// The branch its bottom pull request is built on ("main").
+    public var base: String?
+    /// Its pull requests, bottom first (empty from a list kept before they were read).
+    public var members: [GitHubStackMember]
 
-    public init(position: Int, size: Int) {
+    public init(position: Int, size: Int, number: Int? = nil, base: String? = nil, members: [GitHubStackMember] = []) {
         self.position = position
         self.size = size
+        self.number = number
+        self.base = base
+        self.members = members
+    }
+
+    private enum CodingKeys: String, CodingKey { case position, size, number, base, members }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        position = try container.decode(Int.self, forKey: .position)
+        size = try container.decode(Int.self, forKey: .size)
+        number = try container.decodeIfPresent(Int.self, forKey: .number)
+        base = try container.decodeIfPresent(String.self, forKey: .base)
+        members = (try? container.decodeIfPresent([GitHubStackMember].self, forKey: .members)) ?? []
+    }
+}
+
+/// One of a stack's pull requests, as the stack's list says it.
+public struct GitHubStackMember: Hashable, Codable, Sendable {
+    public var number: Int
+    /// Its branch ("fdm/cr-1-score").
+    public var branch: String?
+    /// Merged, or closed without merging: not open, either way.
+    public var isOpen: Bool
+    public var isMerged: Bool
+
+    public init(number: Int, branch: String? = nil, isOpen: Bool = true, isMerged: Bool = false) {
+        self.number = number
+        self.branch = branch
+        self.isOpen = isOpen
+        self.isMerged = isMerged
     }
 }
 

@@ -409,6 +409,7 @@ struct TabSwitcherView: View {
                                         }
                                     },
                                     onOpenInTab: { openLiveRowInTab($0, folder: folder) },
+                                    onOpenStack: { openLiveStackInTab($0, folder: folder) },
                                     onSettings: { showsLiveFolderSettings = true },
                                     onSignIn: { showsGitHubSignIn = true },
                                     onDismiss: closeLivePanel)
@@ -425,6 +426,12 @@ struct TabSwitcherView: View {
     /// switcher goes down onto it.
     private func openLiveRowInTab(_ pullRequest: GitHubPullRequest, folder: LiveFolder) {
         guard opening == nil, LiveFolderOpening.openInTab(pullRequest, folder: folder, store: store) else { return }
+        dismiss()
+    }
+
+    /// A stack's header tapped: GitHub's page for the stack, in the header's own tab.
+    private func openLiveStackInTab(_ stack: LiveFolderStack, folder: LiveFolder) {
+        guard opening == nil, LiveFolderOpening.openInTab(stack, folder: folder, store: store) else { return }
         dismiss()
     }
 

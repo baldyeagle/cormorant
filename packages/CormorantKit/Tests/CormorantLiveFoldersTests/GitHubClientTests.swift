@@ -7,13 +7,12 @@ import Testing
     /// Shaped like github.com's answer (2026-12-01), names made up.
     private func pullRequest(_ id: String, number: Int, repo: String = "octo/app", updated: String,
                              author: String = #"{"__typename":"User","login":"octocat"}"#,
-                             draft: Bool = false, review: String = "null", checks: String? = #""SUCCESS""#,
-                             stack: String = #""stack":null,"stackEntry":null"#) -> String {
+                             draft: Bool = false, review: String = "null", checks: String? = #""SUCCESS""#) -> String {
         """
         {"__typename":"PullRequest","id":"\(id)","number":\(number),"title":"Fix \(number)",\
         "url":"https://github.com/\(repo)/pull/\(number)","isDraft":\(draft),"updatedAt":"\(updated)",\
         "reviewDecision":\(review),"headRefOid":"sha-\(number)","repository":{"nameWithOwner":"\(repo)"},"author":\(author),\
-        "statusCheckRollup":\(checks.map { "{\"state\":\($0)}" } ?? "null"),\(stack),\
+        "statusCheckRollup":\(checks.map { "{\"state\":\($0)}" } ?? "null"),\
         "reviews":{"nodes":[{"submittedAt":"2026-11-0\(number % 9 + 1)T08:00:00Z"}]}}
         """
     }
@@ -129,15 +128,37 @@ import Testing
         #expect(results.pullRequests.isEmpty && results.failed.isEmpty)
     }
 
-    @Test func aStackedPullRequestKnowsItsPlace() async throws {
-        let transport = FakeTransport([.ok(body([
-            pullRequest("PR_a", number: 1, updated: "2026-12-01T10:00:00Z",
-                        stack: #""stack":{"size":3},"stackEntry":{"position":2}"#) + ","
-                + pullRequest("PR_b", number: 2, updated: "2026-12-01T09:00:00Z", stack: #""stack":{"size":3},"stackEntry":null"#),
-            "",
-        ]))])
-        let results = try await GitHubClient(transport: transport).pullRequests(for: filters, token: "tok")
-        #expect(results.pullRequests.map(\.stack) == [GitHubStack(position: 2, size: 3), nil])
+    @Test func aRepositorysOpenStacksGiveTheirPullRequestsPlacesBottomFirst() async throws {
+        let transport = FakeTransport([.ok(#"[{"number":12,"open":true,"base":{"ref":"main"},"pull_requests":[{"number":4,"state":"closed","merged_at":"2026-12-14T23:00:00Z","head":{"ref":"x/1"}},{"number":6,"state":"open","head":{"ref":"x/2"}},{"number":5,"head":{"ref":"x/3"}}]},{"number":9,"open":false,"pull_requests":[{"number":1},{"number":2}]},{"number":13,"pull_requests":[{"number":21,"state":"closed"},{"number":20}]},{"number":11,"open":true,"pull_requests":[{"number":6},{"number":30}]}]"#)])
+        let places = try await GitHubClient(transport: transport).stacks(in: "octo/app", token: "tok")
+        // #6 is in two open stacks: the newer (first) says where. #21, closed unmerged, has no place.
+        #expect(places.mapValues { "\($0.number ?? 0): \($0.position)/\($0.size)" }
+            == [4: "12: 1/3", 6: "12: 2/3", 5: "12: 3/3", 20: "13: 1/1", 30: "11: 2/2"])
+        let stack = try #require(places[6])
+        #expect(stack.base == "main")
+        #expect(stack.members == [GitHubStackMember(number: 4, branch: "x/1", isOpen: false, isMerged: true),
+                                  GitHubStackMember(number: 6, branch: "x/2"), GitHubStackMember(number: 5, branch: "x/3")])
+        let request = try #require(transport.requests.first)
+        #expect(request.url?.absoluteString == "https://api.github.com/repos/octo/app/stacks?per_page=100")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer tok")
+        #expect(request.httpMethod == "GET")
+    }
+
+    @Test func aRefusedOrUnreadableStacksListThrows() async throws {
+        await #expect(throws: GitHubError.forbidden) {
+            try await GitHubClient(transport: FakeTransport([.response(status: 403, headers: [:], body: "{}")]))
+                .stacks(in: "octo/app", token: "tok")
+        }
+        await #expect(throws: GitHubError.self) {
+            try await GitHubClient(transport: FakeTransport([.ok(#"{"message":"Not Found"}"#)])).stacks(in: "octo/app", token: "tok")
+        }
+    }
+
+    @Test func onlyAnOwnerAndNameMakeAStacksURL() {
+        #expect(GitHubClient.stacksURL("octo/app.js")?.absoluteString == "https://api.github.com/repos/octo/app.js/stacks?per_page=100")
+        for bad in ["octo", "octo/app/x", "../app", "octo/..", "octo/a?b", "octo/a b", "/app", "octo/", "octo/ápp"] {
+            #expect(GitHubClient.stacksURL(bad) == nil, "\(bad)")
+        }
     }
 
     @Test func installationsAreTheAccountsAndOrganizationsTheAppIsOn() async throws {

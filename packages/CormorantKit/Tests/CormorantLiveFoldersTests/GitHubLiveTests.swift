@@ -22,7 +22,8 @@ struct GitHubLiveTests {
         #expect(results.rateLimit != nil)
         #expect(!results.pullRequests.isEmpty, "cli/cli always has open pull requests")
         #expect(results.counts[.owner(GitHubOwner(login: "github", isOrganization: true))] ?? 0 > 0)
-        #expect(results.pullRequests.contains { $0.stack != nil }, "cli/cli has stacked pull requests (2026-12-01)")
+        let stacks = try await GitHubClient().stacks(in: "cli/cli", token: token)
+        #expect(!stacks.isEmpty, "cli/cli has stacked pull requests (2026-12-01)")
         #expect(results.pullRequests.allSatisfy { $0.url.host() == "github.com" && $0.number > 0 })
     }
 }

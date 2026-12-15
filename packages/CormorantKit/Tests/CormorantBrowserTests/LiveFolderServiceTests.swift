@@ -19,11 +19,16 @@ private final class ScriptedGitHub: HTTPTransport {
             return .headers(body, headers)
         }
     }
-    private let state = Mutex<(graphQL: [Answer], requests: [URLRequest])>(([], []))
+    private let state = Mutex<(graphQL: [Answer], stacks: [String: [Answer]], requests: [URLRequest])>(([], [:], []))
     /// Runs while a GraphQL request is out, before its answer comes back: something happening meanwhile.
     let meanwhile = Mutex<(@Sendable () async -> Void)?>(nil)
 
     func answerGraphQL(_ answers: Answer...) { state.withLock { $0.graphQL += answers } }
+    /// What `repository`'s stacks list answers next, in turn; past these, an empty list.
+    func answerStacks(_ repository: String, _ answers: Answer...) {
+        state.withLock { $0.stacks["/repos/\(repository)/stacks", default: []] += answers }
+    }
+    var stacksRequests: [URL] { state.withLock { $0.requests.compactMap(\.url).filter { $0.path().hasSuffix("/stacks") } } }
     func whileWaiting(_ action: @escaping @Sendable () async -> Void) { meanwhile.withLock { $0 = action } }
     var graphQLRequests: Int { state.withLock { $0.requests.filter { $0.url == GitHubClient.endpoint }.count } }
     /// The pull request IDs the last GraphQL request followed (`ids`).
@@ -47,6 +52,8 @@ private final class ScriptedGitHub: HTTPTransport {
             $0.requests.append(request)
             switch url {
             case GitHubClient.endpoint: return $0.graphQL.isEmpty ? .status(502, [:]) : $0.graphQL.removeFirst()
+            case let url where url.path().hasSuffix("/stacks"):
+                return $0.stacks[url.path()]?.isEmpty == false ? $0.stacks[url.path()]!.removeFirst() : .body("[]")
             case GitHubClient.userURL: return .body(#"{"login":"octocat"}"#)
             case GitHubClient.installationsURL:
                 return .body(#"{"installations":[{"account":{"login":"octocat","type":"User"}},{"account":{"login":"octo-org","type":"Organization"}}]}"#)
@@ -74,13 +81,14 @@ private final class ScriptedGitHub: HTTPTransport {
 }
 
 private func pullRequest(_ id: String, head: String = "sha1", checks: String = "SUCCESS", title: String = "Fix",
-                         number: Int = 1, updated: String = "2026-12-01T10:00:00Z", merged: String? = nil) -> String {
+                         number: Int = 1, updated: String = "2026-12-01T10:00:00Z", merged: String? = nil,
+                         repository: String = "octo/app") -> String {
     let state = merged.map { #""state":"MERGED","mergedAt":"\#($0)","# } ?? ""
     return """
     {"__typename":"PullRequest","id":"\(id)","number":\(number),"title":"\(title)","url":"https://github.com/octo/app/pull/\(number)",\
     \(state)"isDraft":false,"updatedAt":"\(updated)","reviewDecision":null,"headRefOid":"\(head)",\
-    "repository":{"nameWithOwner":"octo/app"},"author":{"__typename":"User","login":"octocat"},\
-    "statusCheckRollup":{"state":"\(checks)"},"stack":null,"stackEntry":null,"reviews":{"nodes":[]}}
+    "repository":{"nameWithOwner":"\(repository)"},"author":{"__typename":"User","login":"octocat"},\
+    "statusCheckRollup":{"state":"\(checks)"},"reviews":{"nodes":[]}}
     """
 }
 
@@ -703,6 +711,96 @@ struct LiveFolderServiceTests {
         #expect(relaunched.login == "octocat")
     }
 
+    @Test func stacksComeFromEachRepositorysListAndSurviveAMissedAnswer() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let prs = [pullRequest("PR_a", number: 7), pullRequest("PR_b", number: 8, updated: "2026-12-01T09:00:00Z"),
+                   pullRequest("PR_c", number: 3, updated: "2026-12-01T08:00:00Z", repository: "octo/site")]
+        // Each row's place, "2/2", or "-" for none.
+        let stacks = { (folders: LiveFolders) in
+            Dictionary(uniqueKeysWithValues: folders.rows(folder).map { ($0.id, $0.stack.map { "\($0.position)/\($0.size)" } ?? "-") })
+        }
+        let asked = { rig.github.stacksRequests.count }
+
+        rig.github.answerGraphQL(answer(mine: prs), answer(mine: prs), answer(mine: prs))
+        rig.github.answerStacks("octo/app", .body(#"[{"number":2,"open":true,"pull_requests":[{"number":6},{"number":7}]},{"number":1,"open":false,"pull_requests":[{"number":8},{"number":9}]}]"#))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(Set(rig.github.stacksRequests.map { $0.path() }) == ["/repos/octo/app/stacks", "/repos/octo/site/stacks"])
+        #expect(stacks(rig.folders) == ["PR_a": "2/2", "PR_b": "-", "PR_c": "-"],
+                "only open stacks; a repository with none has none")
+
+        // Moments later (another folder, or Refresh): the same answers, not asked for again.
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(asked() == 2)
+        #expect(stacks(rig.folders)["PR_a"] == "2/2")
+
+        // A minute on, octo/app's list fails and octo/site's comes: each keeps or takes its place.
+        rig.clock.advance(60)
+        rig.github.answerStacks("octo/app", .status(502, [:]))
+        rig.github.answerStacks("octo/site", .body(#"[{"number":4,"open":true,"pull_requests":[{"number":3},{"number":10}]}]"#))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(asked() == 4)
+        #expect(stacks(rig.folders) == ["PR_a": "2/2", "PR_b": "-", "PR_c": "1/2"])
+
+        // After a relaunch, with octo/app's list failing: its pull requests keep the places they were
+        // shown with; one new since has none.
+        await rig.folders.cacheWritten()
+        let relaunched = rig.make()
+        let more = prs + [pullRequest("PR_d", number: 11, updated: "2026-12-01T07:00:00Z")]
+        rig.github.answerGraphQL(answer(mine: more), answer(mine: more), answer(mine: more))
+        rig.github.answerStacks("octo/app", .status(502, [:]))
+        await relaunched.refresh(folder.id, force: true)
+        #expect(stacks(relaunched) == ["PR_a": "2/2", "PR_b": "-", "PR_c": "-", "PR_d": "-"])
+
+        // A failed list isn't asked for again a minute on, only after a while.
+        let before = asked()
+        rig.clock.advance(60)
+        await relaunched.refresh(folder.id, force: true)
+        #expect(asked() == before + 1, "octo/site's only")
+
+        // Its list answers again, without that stack: the mark goes.
+        rig.clock.advance(LiveFolders.stacksRetryAfter)
+        await relaunched.refresh(folder.id, force: true)
+        #expect(stacks(relaunched) == ["PR_a": "-", "PR_b": "-", "PR_c": "-", "PR_d": "-"])
+    }
+
+    @Test func aStacksPageTabIsShownByItsHeaderNotListedAgain() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let prs = [pullRequest("PR_a", number: 7), pullRequest("PR_b", number: 8, updated: "2026-12-01T09:00:00Z")]
+        rig.github.answerGraphQL(answer(mine: prs))
+        rig.github.answerStacks("octo/app", .body(#"[{"number":2,"open":true,"pull_requests":[{"number":7},{"number":8}]}]"#))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.items(folder).map(\.id) == ["stack:octo/app#2"])
+        let stack = try #require(rig.folders.items(folder).first.flatMap { if case .stack(let stack) = $0 { stack } else { nil } })
+        let url = try #require(stack.url)
+        let pageTab = try #require(rig.store.openLiveFolderItem(url, item: stack.id, inLiveFolder: folder.id))
+        #expect(rig.folders.tabsShownAsRows.contains(pageTab))
+        rig.store.newTab()
+        let shown = AddressPanel.shown(for: "pull", lookup: .init(), in: rig.store, liveFolders: rig.folders)
+        #expect(AddressPanel.tabsInOpenFolder(folder.id, shown: shown, in: rig.store, liveFolders: rig.folders).contains(pageTab))
+    }
+
+    @Test func aRateLimitedStacksListIsntAskedForUntilItResets() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let reset = Int(rig.clock.now.timeIntervalSince1970) + 600
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]), answer(mine: [pullRequest("PR_a")]),
+                                 answer(mine: [pullRequest("PR_a")]))
+        rig.github.answerStacks("octo/app", .status(403, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "\(reset)"]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.status(folder.id).problem == nil, "the folder's rows still come")
+        rig.clock.advance(60)
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.stacksRequests.count == 1)
+        rig.clock.advance(600)
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.github.stacksRequests.count == 2)
+    }
+
     @Test func theDemoGitHubShowsOneOfEachStatus() async throws {
         let rig = try await rig()
         defer { end(rig) }
@@ -711,9 +809,10 @@ struct LiveFolderServiceTests {
         await demo.refreshInstallations()
         await demo.refresh(folder.id, force: true)
         let rows = demo.rows(folder)
-        #expect(rows.map(\.number) == [645, 66, 12, 68])
+        #expect(rows.map(\.number) == [645, 69, 66, 12, 68])
         #expect(rows.first?.isWaitingOnMyReview == true)
-        #expect(rows.contains { $0.stack == GitHubStack(position: 2, size: 3) && $0.checks == .pending })
+        #expect(rows.contains { $0.stack?.position == 2 && $0.stack?.size == 3 && $0.checks == .pending })
+        #expect(demo.items(folder).map(\.id) == ["PR_demo645", "stack:octocat/cormorant#70", "PR_demo12", "PR_demo68"])
         #expect(demo.installations.count == 2)
 
         rig.store.setGitHubFilters(folder.id, GitHubPullRequestFilters(owners: [GitHubOwner(login: "octocat", isOrganization: false)]))

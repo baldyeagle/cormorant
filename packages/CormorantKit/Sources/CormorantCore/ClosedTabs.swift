@@ -14,6 +14,13 @@ public struct ClosedTab: Codable, Hashable, Sendable {
     public let closedAt: Date
 }
 
+extension ClosedTab {
+    /// The same entry with the tab changed.
+    func with(_ tab: Tab) -> ClosedTab {
+        ClosedTab(tab: tab, index: index, folder: folder, profileID: profileID, closedAt: closedAt)
+    }
+}
+
 extension BrowserState {
     /// At most this many closed tabs are kept to reopen.
     static let closedTabLimit = 25
@@ -35,10 +42,10 @@ extension BrowserState {
 
     /// Brings back the tab closed last on this device, as it was: the same tab (its ID, so the app
     /// restores its back/forward history), in its place among its Space's tabs and in its folder (the
-    /// folder back too, if closing it emptied it), in front. Its archive entry goes. Skips a tab no
-    /// longer in the archive (restored from it, deleted, or dropped on another device), one open again,
-    /// and one closed more than `closedTabLifetime` ago. A Space gone or archived since, it comes back
-    /// in the Space outside Incognito. Nil when there's none.
+    /// folder back too, if closing it emptied it) or its live folder's row, in front. Its archive entry
+    /// goes. Skips a tab no longer in the archive (restored from it, deleted, or dropped on another
+    /// device), one open again, and one closed more than `closedTabLifetime` ago. A Space gone or
+    /// archived since, it comes back in the Space outside Incognito. Nil when there's none.
     @discardableResult
     public mutating func reopenClosedTab(now: Date = .now) -> Tab? {
         reopenClosedTabEntry(now: now)?.tab
@@ -65,9 +72,18 @@ extension BrowserState {
                     tab.folderID = nil
                 }
             }
-            // A live folder's row's tab comes back a tab of its own: the row may have one again.
-            tab.liveFolderID = nil
-            tab.liveFolderItemID = nil
+            // A live folder's row's tab comes back the row's, unless the folder's gone or in another
+            // Space, or the row has another tab since: then it's a tab of its own.
+            let backInItsRow = if let folderID = tab.liveFolderID, let itemID = tab.liveFolderItemID {
+                liveFolder(folderID)?.spaceID == tab.spaceID && tab.folderID == nil
+                    && liveFolderTab(folderID, item: itemID) == nil
+            } else {
+                false
+            }
+            if !backInItsRow {
+                tab.liveFolderID = nil
+                tab.liveFolderItemID = nil
+            }
             // A pane comes back a tab of its own: its split may be gone, full or moved since.
             tab.splitID = nil
             // In another Space than it was, last: its place was among the other Space's tabs.

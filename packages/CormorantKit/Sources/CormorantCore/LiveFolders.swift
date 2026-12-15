@@ -239,9 +239,17 @@ extension BrowserState {
                 for hide in folder.hidden where !hidden.contains(where: { $0.id == hide.id }) { hidden.append(hide) }
             }
             liveFolders[keep].hidden = hidden
+            // Its ID, not `keep`: removing the others can move it.
+            let keptID = liveFolders[keep].id
             liveFolders.removeAll { extra.contains($0.id) }
             for index in tabs.indices where tabs[index].liveFolderID.map(extra.contains) == true {
-                tabs[index].liveFolderID = liveFolders[keep].id
+                tabs[index].liveFolderID = keptID
+            }
+            // A row's tab closed here comes back in the folder kept (`reopenClosedTab(now:)`).
+            for index in closedTabs.indices where closedTabs[index].tab.liveFolderID.map(extra.contains) == true {
+                var tab = closedTabs[index].tab
+                tab.liveFolderID = keptID
+                closedTabs[index] = closedTabs[index].with(tab)
             }
         }
         // A row's tab stays the row's only while it can be: its folder there and in its Space, the tab

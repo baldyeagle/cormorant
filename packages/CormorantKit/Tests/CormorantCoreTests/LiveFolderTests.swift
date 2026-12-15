@@ -108,6 +108,20 @@ import Testing
         #expect(state.liveFolders.first?.hidden.map(\.id) == ["PR_a"])
     }
 
+    /// This device's folder is the newer one and first in the list: its row's tab moves to the older.
+    @Test func whenTheNewerGitHubFolderComesFirstItsRowsTabsMoveToTheOlder() {
+        var state = BrowserState()
+        let mine = state.addLiveFolder(name: "Mac's", source: .gitHub(.default), inSpace: Space.defaultID, now: t0 + 5)
+        let tab = state.openTab(url: URL(string: "https://github.com/octo/app/pull/1")!)
+        state.adopt(tab.id, intoLiveFolder: mine.id, item: "PR_1")
+        var shared = state.shared
+        let older = LiveFolder(spaceID: Space.defaultID, name: "Phone's", source: .gitHub(.default), createdAt: t0)
+        shared.liveFolders.append(older)
+        state.setShared(shared)
+        #expect(state.liveFolders.map(\.id) == [older.id])
+        #expect(state.liveFolderTab(older.id, item: "PR_1")?.id == tab.id)
+    }
+
     @Test func hidingAgainReplacesTheOldHideAndUnhidingRemovesIt() {
         var state = BrowserState()
         let folder = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)

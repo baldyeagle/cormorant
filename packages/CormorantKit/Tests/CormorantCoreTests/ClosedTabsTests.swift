@@ -94,6 +94,51 @@ import Testing
         #expect(state.tab(inside.id)?.folderID == folder.id)
     }
 
+    @Test func aLiveFolderRowsTabComesBackAsTheRowsUnlessTheRowHasAnotherOrTheFolderIsGone() throws {
+        var state = BrowserState()
+        state.openTab(url: url("https://home.example"), now: t0)
+        let live = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID, now: t0)
+        let pr = state.openTab(url: url("https://github.com/octo/app/pull/1"), now: t0 + hour)
+        state.adopt(pr.id, intoLiveFolder: live.id, item: "PR_1")
+        state.close(tabID: pr.id, now: t0 + 2 * hour)
+        state.reopenClosedTab(now: t0 + 3 * hour)
+        #expect(state.liveFolderTab(live.id, item: "PR_1")?.id == pr.id, "not back in its row")
+        #expect(state.activeTabID == pr.id)
+
+        // The row opened another tab while this one was closed: this one comes back a tab of its own.
+        state.close(tabID: pr.id, now: t0 + 4 * hour)
+        let again = state.openTab(url: url("https://github.com/octo/app/pull/1"), now: t0 + 5 * hour)
+        state.adopt(again.id, intoLiveFolder: live.id, item: "PR_1")
+        state.reopenClosedTab(now: t0 + 6 * hour)
+        #expect(state.tab(pr.id)?.isInLiveFolder == false)
+        #expect(state.liveFolderTab(live.id, item: "PR_1")?.id == again.id)
+
+        // Its live folder deleted since: a tab of its own.
+        state.close(tabID: again.id, now: t0 + 7 * hour)
+        state.removeLiveFolder(live.id)
+        state.reopenClosedTab(now: t0 + 8 * hour)
+        #expect(state.tab(again.id)?.isInLiveFolder == false)
+    }
+
+    /// Another device's GitHub folder, older than this one's, turned up while the row's tab was closed:
+    /// the folders become the older one, and the tab comes back in its row there.
+    @Test func aLiveFolderRowsTabComesBackInTheFolderItsFolderBecame() throws {
+        var state = BrowserState()
+        state.openTab(url: url("https://home.example"), now: t0)
+        let mine = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID, now: t0 + hour)
+        let pr = state.openTab(url: url("https://github.com/octo/app/pull/1"), now: t0 + hour)
+        state.adopt(pr.id, intoLiveFolder: mine.id, item: "PR_1")
+        state.close(tabID: pr.id, now: t0 + 2 * hour)
+        var shared = state.shared
+        let older = LiveFolder(spaceID: Space.defaultID, name: "PRs", source: .gitHub(.default), createdAt: t0)
+        shared.liveFolders.append(older)
+        state.setShared(shared)
+        #expect(state.liveFolders.map(\.id) == [older.id])
+
+        state.reopenClosedTab(now: t0 + 3 * hour)
+        #expect(state.liveFolderTab(older.id, item: "PR_1")?.id == pr.id)
+    }
+
     @Test func aTabWhoseSpaceIsGoneComesBackInTheActiveOne() throws {
         let trip = Space(name: "Trip")
         var state = BrowserState(spaces: [.default, trip])

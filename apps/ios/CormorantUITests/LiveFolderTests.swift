@@ -53,4 +53,31 @@ final class LiveFolderTests: UITestCase {
         XCTAssertEqual(level.value as? String, "Everywhere")
         withExtendedLifetime(server) {}
     }
+
+    /// The demo's stack (two of its pull requests in the folder) is one group: a tap on its header
+    /// closes it, another opens it. What it holds and says is CormorantKit's LiveFolderStacksTests.
+    func testStackGroupClosesAndOpens() throws {
+        let server = try FixtureServer(html: Self.page)
+        let app = XCUIApplication()
+        app.launchArguments = ["-uiTesting", "-liveFoldersDemo", "-uiTestingOpen", server.url.appending(path: "start").absoluteString]
+        app.launch()
+        XCTAssertTrue(app.webViews.staticTexts["Start"].firstMatch.appears(within: Ceiling.load), "the page didn't load")
+
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Tabs, '")).firstMatch.tapWhenSettled()
+        app.buttons["LiveFolderTile"].firstMatch.tapWhenSettled()
+        let header = app.descendants(matching: .any).matching(identifier: "LiveFolderStack").firstMatch
+        XCTAssertTrue(header.appears(within: Ceiling.ui), "no stack group in the panel")
+        XCTAssertEqual(header.label, "Live folders")
+        let member = app.buttons.matching(NSPredicate(format: "identifier == 'LiveFolderRow' AND label == 'Live folders: GitHub search'"))
+            .firstMatch
+        XCTAssertTrue(member.appears(within: Ceiling.ui), "the stack's pull request isn't under its header")
+
+        header.tapWhenSettled()
+        XCTAssertTrue(member.disappears(within: Ceiling.ui), "a tap on the header didn't close the stack")
+        XCTAssertTrue((header.value as? String)?.hasSuffix("Collapsed") == true)
+
+        header.tapWhenSettled()
+        XCTAssertTrue(member.appears(within: Ceiling.ui), "a second tap didn't open it again")
+        withExtendedLifetime(server) {}
+    }
 }

@@ -207,6 +207,8 @@ struct CommandBar: View {
         case liveFolder(LiveFolder)
         /// A live folder's row: under its open folder (`inFolder`), or found by the typed text.
         case pullRequest(GitHubPullRequest, LiveFolder, inFolder: Bool)
+        /// A stack in an open live folder, its pull requests after it; ↩ opens GitHub's page for it.
+        case stack(LiveFolderStack, LiveFolder)
         /// Under an open live folder with no rows: why (`signIn`: it needs a sign-in, which ↩ starts).
         case liveFolderNote(LiveFolder, String, signIn: Bool)
         case page(HistoryEntry)
@@ -222,6 +224,7 @@ struct CommandBar: View {
             case .folderTab(let tab): "folderTab:\(tab.id)"
             case .liveFolder(let folder): "liveFolder:\(folder.id)"
             case .pullRequest(let pullRequest, let folder, _): "pullRequest:\(folder.id):\(pullRequest.id)"
+            case .stack(let stack, let folder): "stack:\(folder.id):\(stack.id)"
             case .liveFolderNote(let folder, _, _): "liveFolderNote:\(folder.id)"
             case .page(let entry): "page:\(entry.key)"
             case .closed(let entry): "closed:\(entry.id)"
@@ -241,7 +244,7 @@ struct CommandBar: View {
         /// Listed under its open folder, indented.
         var isInFolder: Bool {
             switch self {
-            case .folderTab, .liveFolderNote: true
+            case .folderTab, .liveFolderNote, .stack: true
             case .pullRequest(_, _, let inFolder): inFolder
             default: false
             }
@@ -328,7 +331,15 @@ struct CommandBar: View {
                     rows.append(.liveFolderNote(folder, LiveFolderWording.emptyNote(
                         liveFolders.status(folder.id), isRefreshing: liveFolders.refreshing.contains(folder.id)), signIn: false))
                 }
-                rows += pullRequests.map { .pullRequest($0, folder, inFolder: true) }
+                for item in LiveFolderItem.items(pullRequests) {
+                    switch item {
+                    case .pullRequest(let pullRequest):
+                        rows.append(.pullRequest(pullRequest, folder, inFolder: true))
+                    case .stack(let stack):
+                        rows.append(.stack(stack, folder))
+                        rows += stack.pullRequests.map { .pullRequest($0, folder, inFolder: true) }
+                    }
+                }
             }
         }
         return rows
@@ -383,6 +394,8 @@ struct CommandBar: View {
         case .pullRequest(let pullRequest, _, _):
             GitHubColor.kind(pullRequest).octicon.image(size: 14)
                 .foregroundStyle(GitHubColor.kind(pullRequest).color)
+        case .stack:
+            Octicon.stack.image(size: 14).foregroundStyle(.secondary)
         case .liveFolderNote(_, _, let signIn):
             Image(systemName: signIn ? "person.crop.circle.badge.plus" : "info.circle").foregroundStyle(.secondary)
         case .page: Image(systemName: "clock").foregroundStyle(.secondary)
@@ -421,6 +434,13 @@ struct CommandBar: View {
                 Text(verbatim: pullRequest.title)
                     .foregroundStyle(pullRequest.isDraft ? .secondary : .primary)
                 Text(verbatim: LiveFolderWording.subtitle(pullRequest))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        case .stack(let stack, _):
+            VStack(alignment: .leading, spacing: 1) {
+                Text(verbatim: stack.name)
+                Text(verbatim: LiveFolderWording.stackSubtitle(stack))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -480,6 +500,8 @@ struct CommandBar: View {
             .foregroundStyle(.secondary)
         case .pullRequest(let pullRequest, _, _):
             PullRequestMarks(pullRequest: pullRequest)
+        case .stack(let stack, _):
+            StackMarks(stack: stack)
         default:
             if isSelected { Text("↩").foregroundStyle(.secondary) }
         }
@@ -586,6 +608,9 @@ struct CommandBar: View {
         case .pullRequest(let pullRequest, let folder, _):
             guard pullRequest.hasGitHubURL else { return }
             store.openLiveFolderItem(pullRequest.url, item: pullRequest.id, inLiveFolder: folder.id)
+        case .stack(let stack, let folder):
+            guard let url = stack.url else { return }
+            store.openLiveFolderItem(url, item: stack.id, inLiveFolder: folder.id)
         case .liveFolderNote(_, _, let signIn):
             guard signIn else { return }
             openWindow(id: GitHubSignInView.windowID)

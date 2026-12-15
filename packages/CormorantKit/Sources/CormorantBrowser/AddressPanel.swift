@@ -151,15 +151,21 @@ public enum AddressPanel {
     }
 
     /// The tabs the open folder (`openFolderID`, when it's listed in `shown`) shows as its own rows:
-    /// a pinned folder's tabs, or the tabs of a live folder's pull requests. Listed again as open tabs,
-    /// they'd be there twice.
+    /// a pinned folder's tabs, or the tabs of a live folder's pull requests and stacks. Listed again as
+    /// open tabs, they'd be there twice.
     public static func tabsInOpenFolder(_ openFolderID: UUID?, shown: Shown, in store: BrowserStore,
                                         liveFolders: LiveFolders?) -> Set<UUID> {
         guard let openFolderID else { return [] }
         if let item = shown.pinItems.first(where: { $0.id == openFolderID }) { return Set(item.tabs.map(\.id)) }
         guard let folder = shown.liveFolders.first(where: { $0.id == openFolderID }), let liveFolders,
               liveFolders.isSignedIn else { return [] }
-        return Set(liveFolders.rows(folder).compactMap { store.state.liveFolderTab(folder.id, item: $0.id)?.id })
+        let itemIDs = liveFolders.items(folder).flatMap { item -> [String] in
+            switch item {
+            case .pullRequest(let pullRequest): [pullRequest.id]
+            case .stack(let stack): [stack.id] + stack.pullRequests.map(\.id)
+            }
+        }
+        return Set(itemIDs.compactMap { store.state.liveFolderTab(folder.id, item: $0)?.id })
     }
 
     /// The pull requests `query` matches in every live folder that shows (its switch on), in each

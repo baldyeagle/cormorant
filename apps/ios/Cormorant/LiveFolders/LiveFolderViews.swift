@@ -199,6 +199,8 @@ struct LiveFolderPanel: View {
     let onOpen: (GitHubPullRequest) -> Void
     /// A row's Open in Tab (or Open in GitHub App, with the app not there).
     let onOpenInTab: (GitHubPullRequest) -> Void
+    /// A stack's header tapped: its page on GitHub, in a tab.
+    let onOpenStack: (LiveFolderStack) -> Void
     let onSettings: () -> Void
     let onSignIn: () -> Void
     let onDismiss: () -> Void
@@ -310,10 +312,16 @@ struct LiveFolderPanel: View {
 
     private func list(_ rows: [GitHubPullRequest]) -> some View {
         VStack(spacing: 0) {
-            ForEach(Array(rows.enumerated()), id: \.element.id) { index, pullRequest in
+            ForEach(Array(LiveFolderItem.items(rows).enumerated()), id: \.element.id) { index, item in
                 if index > 0 { Divider().padding(.leading, 49) }
-                PullRequestRow(pullRequest: pullRequest, folder: folder, onOpen: { onOpen(pullRequest) },
-                               onOpenInTab: { onOpenInTab(pullRequest) })
+                switch item {
+                case .pullRequest(let pullRequest):
+                    PullRequestRow(pullRequest: pullRequest, folder: folder, onOpen: { onOpen(pullRequest) },
+                                   onOpenInTab: { onOpenInTab(pullRequest) })
+                case .stack(let stack):
+                    StackGroup(stack: stack, folder: folder, onOpen: onOpen, onOpenInTab: onOpenInTab,
+                               onOpenStack: { onOpenStack(stack) })
+                }
             }
         }
     }
@@ -355,13 +363,16 @@ struct LiveFolderPanel: View {
 }
 
 /// A pull request as a row: the PR octicon (grey for a draft), its title, then "owner/repo #n" and its
-/// marks: place in a stack, review state, checks. The title is a stranger's text: never Markdown.
+/// marks: place in a stack, review state, checks. The title is a stranger's text: never Markdown. In a
+/// stack's group (`inStack`), its title is less the prefix the group's name says, its second line its
+/// number and branch, and its icon a point on the stack's rail.
 struct PullRequestRow: View {
     @Environment(BrowserStore.self) private var store
     let pullRequest: GitHubPullRequest
     let folder: LiveFolder
     let onOpen: () -> Void
     let onOpenInTab: () -> Void
+    var inStack: (title: String, branch: String?)?
 
     /// The row's own tab is the one in front, whatever page of the pull request it's on.
     private var isShown: Bool {
@@ -377,15 +388,17 @@ struct PullRequestRow: View {
                             color: pullRequest.isMerged ? .pullRequestMerged
                                 : pullRequest.isDraft ? .pullRequestDraft : .pullRequestOpen,
                             label: LiveFolderWording.kindLabel(pullRequest))
+                    .stackRailPoint(inStack == nil ? nil : pullRequest.isMerged ? .merged : .open, id: pullRequest.id)
                     .padding(.top, 1)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: pullRequest.title)
+                    Text(verbatim: inStack?.title ?? pullRequest.title)
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(pullRequest.isDraft || pullRequest.isMerged ? .secondary : .primary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     HStack(spacing: 8) {
-                        Text(verbatim: LiveFolderWording.subtitle(pullRequest))
+                        Text(verbatim: inStack.map { LiveFolderWording.stackMemberSubtitle(pullRequest, branch: $0.branch) }
+                            ?? LiveFolderWording.subtitle(pullRequest))
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         marks
@@ -425,7 +438,8 @@ struct PullRequestRow: View {
 
     @ViewBuilder
     private var openMarks: some View {
-        if let stack = pullRequest.stack {
+        // In a group, its place is the rail's to say.
+        if inStack == nil, let stack = pullRequest.stack {
             HStack(spacing: 3) {
                 OcticonMark(image: .octiconStack, size: 12, label: "Stack")
                 Text(LiveFolderWording.stackText(stack))
@@ -526,6 +540,12 @@ enum LiveFolderOpening {
         return store.openLiveFolderItem(pullRequest.url, item: pullRequest.id, inLiveFolder: folder.id) != nil
     }
 
+    /// GitHub's page for a stack, in the tab the live folder keeps for it.
+    static func openInTab(_ stack: LiveFolderStack, folder: LiveFolder, store: BrowserStore) -> Bool {
+        guard let url = stack.url else { return false }
+        return store.openLiveFolderItem(url, item: stack.id, inLiveFolder: folder.id) != nil
+    }
+
     /// A github.com page (sign-in, the app's installations, its authorizations) in a tab in the live
     /// folder's Space, where GitHub's cookies are, with Settings and the switcher closed over it.
     static func openGitHubPage(_ url: URL, store: BrowserStore) {
@@ -533,5 +553,292 @@ enum LiveFolderOpening {
         if spaceID == Space.incognitoID { spaceID = Space.defaultID }
         guard store.openLink(url, inBackground: false, inSpace: spaceID, from: nil, handoff: nil) != nil else { return }
         store.closeSheetsRequest += 1
+    }
+}
+
+// MARK: - Stacks
+
+/// A stack two or more of whose pull requests are in the folder: its header, then (open) its pull
+/// requests, top of the stack first, down to the branch it's built on, a rail through their icons and
+/// no dividers between them. Open or closed is this device's alone.
+struct StackGroup: View {
+    let stack: LiveFolderStack
+    let folder: LiveFolder
+    let onOpen: (GitHubPullRequest) -> Void
+    let onOpenInTab: (GitHubPullRequest) -> Void
+    let onOpenStack: () -> Void
+    @AppStorage private var storedClosed: Bool
+    /// What's drawn, changed inside the animation (a defaults write can land outside it), and kept
+    /// in step with the stored value (the other copy `ViewThatFits` keeps, the other panel).
+    @State private var shownClosed: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(BrowserStore.self) private var store
+
+    init(stack: LiveFolderStack, folder: LiveFolder, onOpen: @escaping (GitHubPullRequest) -> Void,
+         onOpenInTab: @escaping (GitHubPullRequest) -> Void, onOpenStack: @escaping () -> Void) {
+        self.stack = stack
+        self.folder = folder
+        self.onOpen = onOpen
+        self.onOpenInTab = onOpenInTab
+        self.onOpenStack = onOpenStack
+        _storedClosed = AppStorage(wrappedValue: false, stack.closedKey(folderID: folder.id))
+    }
+
+    private var isClosed: Bool { shownClosed ?? storedClosed }
+
+    /// The tab in front is the stack's page or one of its pull requests': the group sits in a well.
+    private var isFocused: Bool {
+        guard let tab = store.activeTab, tab.liveFolderID == folder.id, let item = tab.liveFolderItemID else { return false }
+        return item == stack.id || stack.pullRequests.contains { $0.id == item }
+    }
+
+    private var motion: Animation { reduceMotion ? .easeOut(duration: 0.2) : .snappy(duration: 0.28) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            StackHeader(stack: stack, folder: folder, isOpen: !isClosed, onOpen: onOpenStack, toggle: toggle)
+            // Its pull requests slide in from under the header and back, clipped to their own place.
+            VStack(spacing: 0) {
+                if !isClosed {
+                    VStack(spacing: 0) {
+                        ForEach(stack.entries) { entry in
+                            switch entry {
+                            case .pullRequest(let pullRequest, let title, let branch):
+                                PullRequestRow(pullRequest: pullRequest, folder: folder, onOpen: { onOpen(pullRequest) },
+                                               onOpenInTab: { onOpenInTab(pullRequest) }, inStack: (title, branch))
+                            case .missing(let number):
+                                StackFootnote(text: LiveFolderWording.stackMissing(number), point: .missing)
+                            }
+                        }
+                        if let base = stack.base { StackFootnote(text: base, point: .base) }
+                    }
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
+                }
+            }
+            .clipped()
+        }
+        .background {
+            RoundedRectangle(cornerRadius: 16)
+                .fill(Color.primary.opacity(0.05))
+                .padding(.horizontal, 6)
+                .opacity(isFocused ? 1 : 0)
+                .animation(.easeOut(duration: 0.18), value: isFocused)
+        }
+        .overlayPreferenceValue(StackRailPoints.self) { points in
+            GeometryReader { proxy in
+                StackRail(points: points.map { ($0.id, $0.kind, proxy[$0.bounds]) }, isOpen: !isClosed)
+            }
+            .allowsHitTesting(false)
+        }
+        .onChange(of: storedClosed) { _, closed in
+            if shownClosed != closed { withAnimation(motion) { shownClosed = closed } }
+        }
+    }
+
+    private func toggle() {
+        let closed = !isClosed
+        withAnimation(motion) { shownClosed = closed }
+        storedClosed = closed
+    }
+}
+
+/// The stack's name and a chevron, over "Stack #659 in owner/repo" and its count and worst check. A
+/// tap opens or closes the group, as a folder does; the button at the end of the name opens GitHub's
+/// page for the stack in a tab.
+private struct StackHeader: View {
+    @Environment(BrowserStore.self) private var store
+    let stack: LiveFolderStack
+    let folder: LiveFolder
+    let isOpen: Bool
+    let onOpen: () -> Void
+    let toggle: () -> Void
+
+    /// Its page's tab is in front, or (closed) one of its pull requests' is.
+    private var isShown: Bool {
+        guard let tab = store.activeTab, tab.liveFolderID == folder.id, let item = tab.liveFolderItemID else { return false }
+        return item == stack.id || (!isOpen && stack.pullRequests.contains { $0.id == item })
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            OcticonMark(image: .octiconStack, size: 17, label: "Stack")
+                .stackRailPoint(.header, id: "header")
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text(verbatim: stack.name)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isOpen ? 90 : 0))
+                        .frame(width: 20)
+                    Spacer(minLength: 8)
+                    if stack.url != nil {
+                        Button(action: onOpen) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 20, alignment: .trailing)
+                                // A target 44 wide and tall, out over the empty line before it.
+                                .padding(.leading, 12)
+                                .padding(.vertical, 12)
+                                .contentShape(.rect)
+                                .padding(.leading, -12)
+                                .padding(.vertical, -12)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Open Stack Page")
+                        .accessibilityIdentifier("LiveFolderStackPage")
+                    }
+                }
+                HStack(spacing: 8) {
+                    Text(verbatim: LiveFolderWording.stackSubtitle(stack))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(LiveFolderWording.stackCount(stack))
+                        .monospacedDigit()
+                        .fixedSize()
+                    if stack.isWaitingOnMyReview {
+                        let review = LiveFolderWording.ReviewMark.waitingOnMe
+                        OcticonMark(image: review.image, size: 13, color: review.color, label: review.label)
+                    }
+                    if let checks = stack.checks {
+                        OcticonMark(image: checks.image, size: checks == .running ? 11 : 13, color: checks.color, label: checks.label)
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(isShown ? Color.primary.opacity(0.08) : .clear, in: .rect(cornerRadius: 14))
+        .padding(.horizontal, 6)
+        .contentShape(.rect)
+        .onTapGesture(perform: toggle)
+        .contextMenu {
+            if stack.url != nil {
+                Button("Open Stack Page", systemImage: "arrow.up.right.square", action: onOpen)
+            }
+            Button(isOpen ? "Close Stack" : "Open Stack", systemImage: isOpen ? "chevron.up" : "chevron.down", action: toggle)
+            if let url = stack.url {
+                Section {
+                    Button("Copy Link", systemImage: "link") { UIPasteboard.general.url = url }
+                    ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
+                }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: stack.name))
+        .accessibilityValue(LiveFolderWording.stackAccessibilityValue(stack) + (isOpen ? ", Expanded" : ", Collapsed"))
+        .accessibilityAddTraits(isShown ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, toggle)
+        .accessibilityAction(named: "Open Stack Page", onOpen)
+        .accessibilityIdentifier("LiveFolderStack")
+    }
+}
+
+/// A short line under the titles with a ring on the rail: a pull request of the stack's the folder
+/// doesn't show, or the branch the stack is built on.
+private struct StackFootnote: View {
+    let text: String
+    let point: StackRailPoint.Kind
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Circle()
+                .strokeBorder(.tertiary, lineWidth: 1.5)
+                .frame(width: 7, height: 7)
+                .stackRailPoint(point, id: text)
+                .frame(width: 17)
+            Text(verbatim: text)
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 2)
+        .padding(.bottom, 10)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A point on a stack's rail, and where it is.
+struct StackRailPoint {
+    enum Kind { case header, open, merged, missing, base }
+    /// Which row it is, so the lines to and from it fade in and out with it and move with it.
+    let id: String
+    let kind: Kind
+    let bounds: Anchor<CGRect>
+}
+
+struct StackRailPoints: PreferenceKey {
+    static let defaultValue: [StackRailPoint] = []
+    static func reduce(value: inout [StackRailPoint], nextValue: () -> [StackRailPoint]) { value += nextValue() }
+}
+
+extension View {
+    /// Marks this view as a point on its stack's rail (nil: not in a stack).
+    @ViewBuilder func stackRailPoint(_ kind: StackRailPoint.Kind?, id: String) -> some View {
+        if let kind {
+            anchorPreference(key: StackRailPoints.self, value: .bounds) { [StackRailPoint(id: id, kind: kind, bounds: $0)] }
+        } else {
+            self
+        }
+    }
+}
+
+/// The line down a stack's icons, from its header to the branch it's built on, stopping short of each:
+/// purple below a merged pull request (for the hour it stays), dashed to or from one the folder doesn't
+/// show. A view per line rather than one drawing, so a line moves with the rows it joins and fades in
+/// and out with them as the group opens and closes.
+private struct StackRail: View {
+    let points: [(id: String, kind: StackRailPoint.Kind, frame: CGRect)]
+    /// Closing, the lines under the header fade as the rows slide up under it (and opening, back in),
+    /// rather than sliding over it.
+    let isOpen: Bool
+
+    private struct Segment: Identifiable {
+        let id: String
+        let x: CGFloat, top: CGFloat, length: CGFloat
+        let color: Color
+        let dashed: Bool
+    }
+
+    private var segments: [Segment] {
+        zip(points, points.dropFirst()).compactMap { a, b in
+            let top = a.frame.maxY + 4, bottom = b.frame.minY - 4
+            guard bottom > top else { return nil }
+            return Segment(id: "\(a.id)>\(b.id)", x: a.frame.midX, top: top, length: bottom - top,
+                           color: a.kind == .merged ? .pullRequestMerged : .secondary.opacity(0.45),
+                           dashed: a.kind == .missing || b.kind == .missing)
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(segments) { segment in
+                RailLine()
+                    .stroke(segment.color, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: segment.dashed ? [2, 3] : []))
+                    .frame(width: 2, height: segment.length)
+                    .offset(x: segment.x - 1, y: segment.top)
+                    .opacity(isOpen || segment.id.hasPrefix("header>") ? 1 : 0)
+                    .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+}
+
+/// A vertical line down the middle of its frame.
+private nonisolated struct RailLine: Shape {
+    func path(in rect: CGRect) -> Path {
+        Path { path in
+            path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+            path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        }
     }
 }

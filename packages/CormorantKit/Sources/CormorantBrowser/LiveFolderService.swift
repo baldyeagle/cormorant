@@ -2,6 +2,7 @@ import CormorantCore
 import CormorantLiveFolders
 import Foundation
 import Observation
+import OSLog
 
 // MARK: - Live folders, on this device
 //
@@ -145,6 +146,14 @@ public final class LiveFolders {
     @ObservationIgnored private var onScreen: [UUID: Int] = [:]
     /// No refresh before this: GitHub's allowance is (nearly) spent.
     @ObservationIgnored private var holdUntil: Date?
+    /// Each repository's stacks as last answered, and when: what every folder's rows take their places
+    /// in a stack from (`withStacks`).
+    @ObservationIgnored private var stacksKnown: [String: (at: Date, places: [Int: GitHubStack])] = [:]
+    /// No stacks asked for before this: GitHub's REST allowance (apart from GraphQL's) is spent.
+    @ObservationIgnored private var stacksHoldUntil: Date?
+    /// Repositories whose stacks list last failed (one the app can't read, say), and when: not asked
+    /// again for `stacksRetryAfter`.
+    @ObservationIgnored private var stacksFailedAt: [String: Date] = [:]
     /// Hidden pull requests the last complete answer didn't have, by folder: a second such answer
     /// lets their hides go.
     @ObservationIgnored private var missing: [UUID: Set<String>] = [:]
@@ -187,19 +196,28 @@ public final class LiveFolders {
 
     public func status(_ folderID: UUID) -> LiveFolderStatus { statuses[folderID] ?? LiveFolderStatus() }
 
-    /// The tabs whose rows are drawn on this device now: every enabled folder's shown rows' tabs, signed
-    /// in. The tab lists leave these out; any other row's tab (its row hidden, gone, or not in this
-    /// device's list) is listed as an ordinary tab.
+    /// The tabs whose rows are drawn on this device now: every enabled folder's shown rows' tabs (and
+    /// its stacks' headers'), signed in. The tab lists leave these out; any other row's tab (its row
+    /// hidden, gone, or not in this device's list) is listed as an ordinary tab.
     public var tabsShownAsRows: Set<UUID> {
         guard isSignedIn else { return [] }
         var shown = Set<UUID>()
         for folder in store.state.liveFolders where isEnabled(folder) {
-            for pullRequest in rows(folder) {
-                if let tab = store.state.liveFolderTab(folder.id, item: pullRequest.id) { shown.insert(tab.id) }
+            for item in LiveFolderItem.items(rows(folder)) {
+                let itemIDs = switch item {
+                case .pullRequest(let pullRequest): [pullRequest.id]
+                case .stack(let stack): [stack.id] + stack.pullRequests.map(\.id)
+                }
+                for itemID in itemIDs {
+                    if let tab = store.state.liveFolderTab(folder.id, item: itemID) { shown.insert(tab.id) }
+                }
             }
         }
         return shown
     }
+
+    /// What the folder lists: its rows, with stacks drawn as groups (`LiveFolderItem.items`).
+    public func items(_ folder: LiveFolder) -> [LiveFolderItem] { LiveFolderItem.items(rows(folder)) }
 
     /// The pull requests the folder shows: the last good list, less the hidden ones and those merged
     /// over `mergedRowLifetime` ago.
@@ -298,6 +316,9 @@ public final class LiveFolders {
         tabChecks = [:]
         tabMerged = []
         unanswerable = []
+        stacksKnown = [:]
+        stacksHoldUntil = nil
+        stacksFailedAt = [:]
     }
 
     /// The last good refresh is over 15 minutes old (or there never was one): the folder's header says
@@ -423,6 +444,78 @@ public final class LiveFolders {
         restartTimer()
     }
 
+    /// At most this many repositories' stacks are asked for in a refresh.
+    static let stackRepositoryLimit = 10
+    /// A repository's stacks this recent aren't asked for again: every folder (and a refresh of all of
+    /// them) shares one answer, and a refresh a minute later asks again.
+    static let stacksFreshFor: TimeInterval = 50
+    /// A repository whose list failed isn't asked again for this long.
+    static let stacksRetryAfter: TimeInterval = 5 * 60
+
+    /// `results`, each open pull request given its place in its stack, from its repository's stacks
+    /// list (REST, a request per repository, all at once, after GraphQL's answer). A repository whose
+    /// list isn't asked for or doesn't come back keeps its last answer, else the places its pull
+    /// requests had (`before`): a missed answer doesn't take the marks away.
+    private func withStacks(_ results: GitHubPullRequestResults, before: [GitHubPullRequest],
+                            token: String) async -> GitHubPullRequestResults {
+        var seen = Set<String>()
+        let repositories = results.pullRequests.filter { !$0.isMerged }.map(\.repository).filter { seen.insert($0).inserted }
+        let now = now()
+        let held = stacksHoldUntil.map { now < $0 } ?? false
+        // Those never answered first, then the longest ago, so past the limit every one has its turn.
+        let asking = held ? [] : Array(repositories.filter { repository in
+            if let failed = stacksFailedAt[repository], now.timeIntervalSince(failed) < Self.stacksRetryAfter { return false }
+            return stacksKnown[repository].map { now.timeIntervalSince($0.at) >= Self.stacksFreshFor } ?? true
+        }.sorted { (stacksKnown[$0]?.at ?? .distantPast) < (stacksKnown[$1]?.at ?? .distantPast) }
+         .prefix(Self.stackRepositoryLimit))
+        let client = client
+        // A task each, all under way at once, then each awaited, rather than a task group: Swift 6.4.2
+        // miscompiles (-O only, so never under `swift test`) a group child that returns a tuple built
+        // with `try await` inside it, as this did, crashing the Mac's Release build at launch
+        // (2026-12-14: `completeFuture` / `TaskGroup::offer`, pure virtual call or null pointer).
+        let priority = Task.currentPriority
+        let tasks = asking.map { repository in
+            (repository, Task.detached(priority: priority) { () -> Result<[Int: GitHubStack], any Error> in
+                do { return .success(try await client.stacks(in: repository, token: token)) } catch { return .failure(error) }
+            })
+        }
+        var answers: [(String, Result<[Int: GitHubStack], any Error>)] = []
+        await withTaskCancellationHandler {
+            for (repository, task) in tasks { answers.append((repository, await task.value)) }
+        } onCancel: {
+            for (_, task) in tasks { task.cancel() }
+        }
+        // Signed out, or in as someone else, meanwhile: these answers were for the old account.
+        guard currentToken()?.accessToken == token else { return results }
+        for (repository, answer) in answers {
+            switch answer {
+            case .success(let places):
+                stacksKnown[repository] = (self.now(), places)
+                stacksFailedAt[repository] = nil
+            case .failure(is CancellationError): break
+            case .failure(let error):
+                Logger.app.notice("Stacks in \(repository, privacy: .public): \(String(describing: error), privacy: .public)")
+                if case GitHubError.rateLimited(let resetAt) = error {
+                    let until = GitHubClient.clamped(resetAt ?? self.now().addingTimeInterval(15 * 60), now: self.now())
+                    stacksHoldUntil = max(stacksHoldUntil ?? until, until)
+                } else {
+                    stacksFailedAt[repository] = self.now()
+                }
+            }
+        }
+        let earlier = Dictionary(before.map { ($0.id, $0.stack) }, uniquingKeysWith: { first, _ in first })
+        var results = results
+        for index in results.pullRequests.indices where !results.pullRequests[index].isMerged {
+            let pullRequest = results.pullRequests[index]
+            results.pullRequests[index].stack = if let known = stacksKnown[pullRequest.repository] {
+                known.places[pullRequest.number]
+            } else {
+                earlier[pullRequest.id] ?? nil
+            }
+        }
+        return results
+    }
+
     /// Refreshes every enabled live folder; `force` even if the list is fresh (Refresh in a menu).
     public func refreshAll(force: Bool) async {
         for folder in store.state.liveFolders { await refresh(folder.id, force: force) }
@@ -460,6 +553,9 @@ public final class LiveFolders {
                 // follow the same IDs, and fail the same way, every time).
                 answer = try await client.pullRequests(for: filters, alsoCounting: counting, checking: lookups ?? [],
                                                        token: token.accessToken)
+            }
+            if let found = answer, currentToken() == token {
+                answer = await withStacks(found, before: status.pullRequests, token: token.accessToken)
             }
         } catch let error as GitHubError {
             status.problem = LiveFolderProblem(error)

@@ -146,7 +146,13 @@ struct CormorantApp: App {
             let run = URL.temporaryDirectory.appending(path: "ui-testing-\(session ?? UUID().uuidString)")
             // Per named session too, so a test that leaves a setting changed can't reach another's relaunch.
             let suite = "dev.baldyeagle.cormorant.ui-testing" + (session.map { ".\($0)" } ?? "")
-            if session == nil { UserDefaults.standard.removePersistentDomain(forName: suite) }
+            if session == nil {
+                UserDefaults.standard.removePersistentDomain(forName: suite)
+                // Stacks closed in a live folder (`LiveFolderStack.closedKey`, kept with `AppStorage`).
+                for key in UserDefaults.standard.dictionaryRepresentation().keys where key.hasPrefix("liveFolderStackClosed_") {
+                    UserDefaults.standard.removeObject(forKey: key)
+                }
+            }
             PageFileShare.cache = SharedFileCache(directory: run.appending(path: "Shared Files"))
             let defaults = UserDefaults(suiteName: suite) ?? .standard
             let settings = AppSettings(defaults: defaults)

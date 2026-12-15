@@ -20,7 +20,7 @@ final class MacBrowserPlatform: BrowserPlatform {
     func configure(_ configuration: WKWebViewConfiguration) {}
 
     func makeChrome(for session: TabSession, in store: BrowserStore) -> any TabChrome {
-        MacTabChrome(session: session)
+        MacTabChrome(session: session, store: store)
     }
 
     func announce(_ message: String) {

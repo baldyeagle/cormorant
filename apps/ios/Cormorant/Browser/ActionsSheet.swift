@@ -107,7 +107,7 @@ struct ActionsSheet: View {
                 }
                 .accessibilityIdentifier("ShareFileTile")
             } else {
-                ShareLink(item: url) {
+                ShareLink(item: TrackingParameters.removed(from: url)) {
                     TileLabel(title: "Share", systemImage: "square.and.arrow.up")
                 }
             }
@@ -338,7 +338,7 @@ private struct NavigationRow: View {
 
     private var copy: some View {
         Button(copied ? "Link Copied" : "Copy Link", systemImage: copied ? "checkmark" : "link") {
-            UIPasteboard.general.url = url
+            UIPasteboard.general.url = TrackingParameters.removed(from: url)
             #if DEBUG
             OwnPasteboardWrite.record()
             #endif

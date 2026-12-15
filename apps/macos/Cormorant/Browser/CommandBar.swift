@@ -172,7 +172,7 @@ struct CommandBar: View {
                 Text("Searching with \(store.settings.searchEngine.name)")
                     .foregroundStyle(.secondary)
             case .editAddress:
-                hint("⇧⌘C", "Copy Link")
+                hint("⇧⌘C", PageCommand.copyURL.title)
                 hint("esc", "Cancel")
                 Spacer()
             }
@@ -200,6 +200,8 @@ struct CommandBar: View {
     enum Row: Identifiable {
         case open(URL)
         case pasteAndGo
+        /// Copy URL or Copy Raw URL: the page on screen's link.
+        case command(PageCommand)
         case tab(CormorantCore.Tab)
         /// A pinned folder, with its tabs; open, they follow it as `folderTab`s.
         case folder(Folder, tabs: [CormorantCore.Tab])
@@ -219,6 +221,7 @@ struct CommandBar: View {
             switch self {
             case .open(let url): "open:\(url.absoluteString)"
             case .pasteAndGo: "paste"
+            case .command(let command): "command:\(command.rawValue)"
             case .tab(let tab): "tab:\(tab.id)"
             case .folder(let folder, _): "folder:\(folder.id)"
             case .folderTab(let tab): "folderTab:\(tab.id)"
@@ -260,10 +263,12 @@ struct CommandBar: View {
     private var sections: [Section] {
         if mode == .editAddress, query == nil {
             let paste = NSPasteboard.general.availableType(from: [.URL, .string]) == nil ? [] : [Row.pasteAndGo]
+            // Under Paste and Go, which ⌘L ↓ ↩ already reaches.
+            let copy = hasPageToCopy ? PageCommand.allCases.map(Row.command) : []
             let host = store.activeTab?.url?.host().map { $0.replacing(/^www\./, with: "") }
             let here = store.activeTab?.url.flatMap(BrowsingHistory.key(for:))
             let site = sitePages.filter { $0.key != here }.prefix(6).map(Row.page)
-            return [Section(title: nil, rows: paste), Section(title: host, rows: Array(site))].filter { !$0.rows.isEmpty }
+            return [Section(title: nil, rows: paste + copy), Section(title: host, rows: Array(site))].filter { !$0.rows.isEmpty }
         }
         let shown = AddressPanel.shown(for: query, lookup: lookup, in: store, liveFolders: liveFolders, tabsFromEverySpace: true)
         var top: [Row] = []
@@ -295,8 +300,10 @@ struct CommandBar: View {
         case nil:
             break
         }
+        // After what the text itself does, so ↩ still does that.
+        let commands = hasPageToCopy ? PageCommand.matching(query).map(Row.command) : []
         return [
-            Section(title: nil, rows: top),
+            Section(title: nil, rows: top + commands),
             Section(title: "Folders", rows: folders),
             Section(title: "Tabs", rows: tabs),
             Section(title: "Pull Requests", rows: pullRequests),
@@ -305,6 +312,9 @@ struct CommandBar: View {
             Section(title: "Search", rows: searches.map(Row.search)),
         ].filter { !$0.rows.isEmpty }
     }
+
+    /// A page is on screen to copy the link of.
+    private var hasPageToCopy: Bool { store.activeTab?.url != nil }
 
     /// The Space's pins and pinned folders, then its live folders, each open folder's tabs or pull
     /// requests after it.
@@ -381,6 +391,7 @@ struct CommandBar: View {
         switch row {
         case .open: Image(systemName: "globe").foregroundStyle(.secondary)
         case .pasteAndGo: Image(systemName: "arrow.right").foregroundStyle(.secondary)
+        case .command: Image(systemName: "link").foregroundStyle(.secondary)
         case .tab(let tab): favicon(tab.url)
         case .folderTab(let tab): favicon(tab.pinnedURL ?? tab.url)
         case .folder(let folder, _):
@@ -420,6 +431,8 @@ struct CommandBar: View {
             Text(Self.shortAddress(url)).fontWeight(.semibold)
         case .pasteAndGo:
             Text("Paste and Go")
+        case .command(let command):
+            Text(command.title)
         case .tab(let tab):
             titled(tab.displayTitle, tab.url.map(Self.shortAddress))
         case .folderTab(let tab):
@@ -479,6 +492,8 @@ struct CommandBar: View {
             Text("Switch to Tab").foregroundStyle(.secondary)
         case .pasteAndGo:
             Text("⇧⌘V").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+        case .command(.copyURL):
+            Text("⇧⌘C").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
         case .folder(let folder, let tabs):
             HStack(spacing: 6) {
                 Text(tabs.count == 1 ? "1 tab" : "\(tabs.count) tabs")
@@ -596,6 +611,8 @@ struct CommandBar: View {
             }
         case .pasteAndGo:
             if let pasted = NSPasteboard.general.string(forType: .string) { store.submit(pasted) }
+        case .command(let command):
+            store.copyActivePageLink(raw: command == .copyRawURL)
         case .tab(let tab), .folderTab(let tab):
             // A blank pane (Add Split View) takes the tab chosen for it, where it can.
             if let blank = store.activeBlankPane, store.fillBlankPane(blank, with: tab.id) { break }

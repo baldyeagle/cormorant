@@ -9,11 +9,13 @@ final class MacTabChrome: NSObject, TabChrome, WKUIDelegate {
     let pictures: BackForwardPictures
     let swipeScript = PageSwipeScript()
     private weak var session: TabSession?
+    private weak var store: BrowserStore?
     private let webView: WKWebView
     private var observations: [NSKeyValueObservation] = []
 
-    init(session: TabSession) {
+    init(session: TabSession, store: BrowserStore) {
         self.session = session
+        self.store = store
         webView = session.webView
         pictures = BackForwardPictures(webView: webView)
         super.init()
@@ -22,7 +24,10 @@ final class MacTabChrome: NSObject, TabChrome, WKUIDelegate {
         let contentController = webView.configuration.userContentController
         contentController.addUserScript(PageSwipeScript.script)
         contentController.add(swipeScript, contentWorld: .defaultClient, name: PageSwipeScript.messageName)
-        (webView as? PageWebView)?.onWillOpenMenu = { [weak self] menu, _ in self?.addSplitItem(to: menu) }
+        (webView as? PageWebView)?.onWillOpenMenu = { [weak self] menu, _ in
+            self?.addSplitItem(to: menu)
+            self?.wrapCopyLink(in: menu)
+        }
         observations = [
             webView.observe(\.effectiveAppearance) { [weak session] _, _ in
                 MainActor.assumeIsolated { session?.pageBackgroundDidChange() }
@@ -113,7 +118,46 @@ final class MacTabChrome: NSObject, TabChrome, WKUIDelegate {
         NSApp.sendAction(action, to: original.target, from: original)
     }
 
+    /// A link's Copy Link copies it as ⇧⌘C does: its trackers taken off, with a toast. WebKit
+    /// knows the link, and doesn't say, so its item still copies, then its copy is swapped for ours.
+    private func wrapCopyLink(in menu: NSMenu) {
+        guard let index = menu.items.firstIndex(where: { $0.identifier?.rawValue == Self.copyLink }) else { return }
+        let original = menu.items[index]
+        let item = NSMenuItem(title: original.title, action: #selector(copyLink(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = original
+        item.identifier = original.identifier
+        menu.removeItem(at: index)
+        menu.insertItem(item, at: index)
+    }
+
+    @objc private func copyLink(_ item: NSMenuItem) {
+        guard let original = item.representedObject as? NSMenuItem, let action = original.action else { return }
+        let pasteboard = NSPasteboard.general
+        let before = pasteboard.changeCount
+        NSApp.sendAction(action, to: original.target, from: original)
+        // The page's process writes it a moment later, one type at a time, the plain text last: ours goes
+        // in once the link and its text are both there and the same as a moment before, so none of
+        // WebKit's writes comes after it. Given up on after three seconds (a page too busy to answer).
+        Task { [weak self] in
+            var last: (url: URL, text: String)?
+            for _ in 0..<120 {
+                try? await Task.sleep(for: .milliseconds(25))
+                guard pasteboard.changeCount != before,
+                      let url = (pasteboard.readObjects(forClasses: [NSURL.self]) as? [URL])?.first,
+                      let text = pasteboard.string(forType: .string)
+                else { continue }
+                if let last, last.url == url, last.text == text {
+                    self?.store?.copyLink(url)
+                    return
+                }
+                last = (url, text)
+            }
+        }
+    }
+
     private static let openLinkInNewWindow = "WKMenuItemIdentifierOpenLinkInNewWindow"
+    private static let copyLink = "WKMenuItemIdentifierCopyLink"
 
     func tabDidBecomeActive() {}
     func tabDidResignActive() {

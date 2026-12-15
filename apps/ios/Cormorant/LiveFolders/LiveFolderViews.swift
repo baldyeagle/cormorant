@@ -480,11 +480,13 @@ struct PullRequestMenu: View {
                 }
             }
             Section {
-                Button("Copy Link", systemImage: "link") { UIPasteboard.general.url = pullRequest.url }
+                Button("Copy Link", systemImage: "link") {
+                    UIPasteboard.general.url = TrackingParameters.removed(from: pullRequest.url)
+                }
                 Button("Copy Reference", systemImage: "number") {
                     UIPasteboard.general.string = LiveFolderWording.reference(pullRequest)
                 }
-                ShareLink(item: pullRequest.url) {
+                ShareLink(item: TrackingParameters.removed(from: pullRequest.url)) {
                     Label("Share", systemImage: "square.and.arrow.up")
                 }
             }
@@ -726,8 +728,10 @@ private struct StackHeader: View {
             Button(isOpen ? "Close Stack" : "Open Stack", systemImage: isOpen ? "chevron.up" : "chevron.down", action: toggle)
             if let url = stack.url {
                 Section {
-                    Button("Copy Link", systemImage: "link") { UIPasteboard.general.url = url }
-                    ShareLink(item: url) { Label("Share", systemImage: "square.and.arrow.up") }
+                    Button("Copy Link", systemImage: "link") {
+                        UIPasteboard.general.url = TrackingParameters.removed(from: url)
+                    }
+                    ShareLink(item: TrackingParameters.removed(from: url)) { Label("Share", systemImage: "square.and.arrow.up") }
                 }
             }
         }

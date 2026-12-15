@@ -267,11 +267,8 @@ private struct PageMenu: View {
                     .disabled(!store.blocking.preferences.isEnabled)
                 Divider()
             }
-            Button("Copy Link") {
-                guard let url = store.activeTab?.url else { return }
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.writeObjects([url as NSURL])
-            }
+            Button(PageCommand.copyURL.title) { store.copyActivePageLink() }
+            Button(PageCommand.copyRawURL.title) { store.copyActivePageLink(raw: true) }
         } label: {
             Image(systemName: "ellipsis")
         }

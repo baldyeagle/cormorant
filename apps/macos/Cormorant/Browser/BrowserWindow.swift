@@ -248,16 +248,23 @@ struct BrowserWindow: View {
                            fractions: store.paneFractions(ofSplit: split.id), focusedID: store.state.activeTabID)
     }
 
-    /// The tab on screen, for the back/forward swipe over the page; none for a split's panes.
-    private func pageSwipeTarget() -> PageSwipe.Target? {
-        guard barMode == nil, splitLayout == nil, let session = store.activeSession,
-              let chrome = session.chrome as? MacTabChrome
-        else { return nil }
+    /// For the back/forward swipe: the tab on the page (`paneID` nil), or a split's pane's. A pane's swipe
+    /// back on its first page doesn't close it.
+    private func pageSwipeTarget(paneID: UUID?) -> PageSwipe.Target? {
+        guard barMode == nil else { return nil }
+        let session: TabSession?
+        if let paneID {
+            session = splitLayout == nil ? nil : store.paneSessions.first { $0.tabID == paneID }
+        } else {
+            session = splitLayout == nil ? store.activeSession : nil
+        }
+        guard let session, let chrome = session.chrome as? MacTabChrome else { return nil }
         let tabID = session.tabID
-        return PageSwipe.Target(
-            webView: session.webView, pictures: chrome.pictures, script: chrome.swipeScript,
+        let closing = paneID != nil ? nil : PageSwipe.Closing(
             landing: { store.backSwipeSnapshot(for: tabID).map { NSImage(cgImage: $0.content, size: .zero) } },
             close: { store.close(tabID) })
+        return PageSwipe.Target(webView: session.webView, pictures: chrome.pictures, script: chrome.swipeScript,
+                                closing: closing)
     }
 
     private func swipeTarget(towardNext: Bool) -> Space? {
@@ -572,7 +579,8 @@ private struct PageArea: NSViewRepresentable {
     let split: SplitLayout?
     let leading: CGFloat
     let platform: MacBrowserPlatform
-    let swipeTarget: () -> PageSwipe.Target?
+    /// The page's tab (nil) or a pane's, for the back/forward swipe.
+    let swipeTarget: (_ paneID: UUID?) -> PageSwipe.Target?
     @Environment(\.colorScheme) private var colorScheme
 
     func makeNSView(context: Context) -> PageAreaView {
@@ -623,10 +631,12 @@ private struct PageArea: NSViewRepresentable {
         private var shownLeading: CGFloat = 8
         private var slide: (from: CGFloat, start: CFTimeInterval)?
         private var displayLink: CADisplayLink?
-        var swipeTarget: () -> PageSwipe.Target? = { nil }
-        private lazy var swipe = PageSwipe(host: self, page: page, target: { [unowned self] in swipeTarget() },
+        var swipeTarget: (_ paneID: UUID?) -> PageSwipe.Target? = { _ in nil }
+        private lazy var swipe = PageSwipe(host: self, page: page, target: { [unowned self] in swipeTarget(nil) },
                                            restingFrame: { [unowned self] in restingPageFrame },
                                            isOverPage: { [unowned self] in isOverPage($0) })
+        /// The swipe the fingers' scroll goes to: the page's, or the pane's it began over.
+        private weak var scrollSwipe: PageSwipe?
         private var monitor: Any?
         private var focusObservers: [NSObjectProtocol] = []
 
@@ -648,6 +658,7 @@ private struct PageArea: NSViewRepresentable {
             addSubview(dropReceiver)
             addSubview(dropZone)
             dropReceiver.dropHandler = self
+            splitView.swipeTarget = { [unowned self] in swipeTarget($0) }
             updateColors()
         }
 
@@ -664,6 +675,8 @@ private struct PageArea: NSViewRepresentable {
                 let single = splitView.isHidden ? split.panes.first { $0.webView === webView && webView != nil }?.tabID : nil
                 // Moving a web view out of its place takes the keys from it: they go to the focused pane.
                 let hadKeys = keysAreIn(page)
+                // The page's swipe, if one's under way, would show through the gaps between the panes.
+                swipe.cancel()
                 splitView.cancelCollapse()
                 if webView?.superview === page { webView?.removeFromSuperview() }
                 webView = newWebView
@@ -848,12 +861,18 @@ private struct PageArea: NSViewRepresentable {
                 if event.type == .rightMouseDown { return event }
                 if event.type == .leftMouseDown {
                     // Picture the page now, in case the click is on a link and it goes.
-                    if isOverPage(event), !swipe.isCovering { swipeTarget()?.pictures.takePicture() }
+                    swipe(at: event).picturePage(for: event)
                     return event
                 }
-                if swipe.handle(event) { return nil }
-                if event.phase == .ended || event.momentumPhase == .ended, isOverPage(event), !swipe.isCovering {
-                    swipeTarget()?.pictures.takePicture(after: .milliseconds(300))
+                // A new scroll goes to the page or pane it's over, and the rest of it to the same one.
+                if event.phase == .began || event.phase.isEmpty && event.momentumPhase.isEmpty {
+                    let next = swipe(at: event)
+                    if let scrollSwipe, scrollSwipe !== next { scrollSwipe.cancel() }
+                    scrollSwipe = next
+                }
+                if (scrollSwipe ?? swipe).handle(event) { return nil }
+                if event.phase == .ended || event.momentumPhase == .ended {
+                    (scrollSwipe ?? swipe).picturePage(for: event, after: .milliseconds(300))
                 }
                 return event
             }
@@ -861,7 +880,10 @@ private struct PageArea: NSViewRepresentable {
             focusObservers = [NSWindow.didResignKeyNotification, NSApplication.didResignActiveNotification].map {
                 NotificationCenter.default.addObserver(forName: $0, object: $0 == NSWindow.didResignKeyNotification ? window : nil,
                                                        queue: .main) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.swipe.cancel() }
+                    MainActor.assumeIsolated {
+                        self?.swipe.cancel()
+                        self?.splitView.cancelSwipes()
+                    }
                 }
             }
         }
@@ -874,9 +896,13 @@ private struct PageArea: NSViewRepresentable {
 
         /// The event is over `view` itself, not something drawn over it.
         private func isOver(_ view: NSView, _ event: NSEvent) -> Bool {
-            guard let content = window?.contentView else { return false }
-            let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
-            return content.hitTest(point)?.isDescendant(of: view) == true
+            PageSwipe.isOver(view, event)
+        }
+
+        /// The back/forward swipe for where the event is: a split's pane's, or the page's.
+        private func swipe(at event: NSEvent) -> PageSwipe {
+            guard !splitView.isHidden else { return swipe }
+            return splitView.swipe(atWindowPoint: event.locationInWindow) ?? swipe
         }
 
         override func layout() {
@@ -949,7 +975,7 @@ extension PageArea.PageAreaView: DevBridgePageArea {
     }
 
     var shownWebView: WKWebView? { webView }
-    var pageView: NSView { page }
-    var isSwiping: Bool { swipe.isSwiping }
+    var pageView: NSView { splitView.isHidden ? page : splitView.focusedPage ?? page }
+    var isSwiping: Bool { swipe.isSwiping || splitView.isSwiping }
 }
 #endif

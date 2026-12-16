@@ -32,5 +32,9 @@
 	<true/>
 	<key>com.apple.security.print</key>
 	<true/>
+	<key>com.apple.security.temporary-exception.iokit-user-client-class</key>
+	<array>
+		<string>AppleActuatorDeviceUserClient</string>
+	</array>
 </dict>
 </plist>

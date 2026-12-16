@@ -159,6 +159,9 @@ final class PageSwipe {
         let edge: CAGradientLayer
         let mark: MarkView
         var armed = false
+        /// The click waits for the swipe to drop back a little below the commit point before it can
+        /// play again, so wavering at that point doesn't click twice (the iPhone's `hapticReady`).
+        var clickReady = true
         /// Let go, and on its way to where it goes.
         var going = false
     }
@@ -446,12 +449,14 @@ final class PageSwipe {
         let mark = place(current, at: progress)
         CATransaction.commit()
         if current.kind == .close {
-            let armed = mark.isArmed
-            // The X goes solid and the trackpad clicks when letting go would close the tab, and again if
-            // it no longer would.
-            if armed != current.armed {
-                NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
-                current.armed = armed
+            // The X goes solid and the trackpad clicks when letting go would close the tab; nothing when it
+            // no longer would, as on the iPhone.
+            let wasArmed = current.armed
+            current.armed = mark.isArmed
+            if progress < Self.commit - 0.05 { current.clickReady = true }
+            if current.armed, !wasArmed, current.clickReady {
+                current.clickReady = false
+                TrackpadClick.play(.armed)
             }
         }
         swipe = current

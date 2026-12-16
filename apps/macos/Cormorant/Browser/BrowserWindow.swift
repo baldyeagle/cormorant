@@ -519,6 +519,10 @@ private struct PageOverlays: View {
 private struct ToastView: View {
     let toast: Toast
     let store: BrowserStore
+    /// Move…'s menu of Spaces is up: the pointer leaving the toast for it doesn't start its time.
+    @State private var menuIsUp = false
+    /// The pointer is over the toast: still held once the menu closes over it.
+    @State private var isHovering = false
 
     var body: some View {
         HStack(spacing: 10) {
@@ -536,7 +540,10 @@ private struct ToastView: View {
         .padding(.trailing, toast.actions.isEmpty ? 14 : 7)
         .background(Color(red: 28 / 255, green: 28 / 255, blue: 30 / 255).opacity(0.9), in: .capsule)
         .shadow(color: .black.opacity(0.25), radius: 15, y: 10)
-        .onHover { store.holdToast($0) }
+        .onHover { hovering in
+            isHovering = hovering
+            store.holdToast(hovering || menuIsUp)
+        }
     }
 
     @ViewBuilder private var icon: some View {
@@ -550,6 +557,18 @@ private struct ToastView: View {
     private func button(_ action: Toast.Action) -> some View {
         Button {
             action.perform()
+            // Move… asks for the Move sheet, which the Mac shows as a menu of Spaces, here. The toast
+            // stays up under it and goes once a Space is chosen (the move's own toast replaces it);
+            // dismissing the menu leaves it up, its time started over unless the pointer is on it.
+            if let request = store.moveRequest {
+                store.moveRequest = nil
+                menuIsUp = true
+                store.holdToast(true)
+                let shown = MoveToSpacePopUp.show(for: request.tabID, store: store)
+                menuIsUp = false
+                store.holdToast(isHovering)
+                if shown { return }
+            }
             store.dismissToast(toast.id)
         } label: {
             HStack(spacing: 5) {
@@ -561,6 +580,8 @@ private struct ToastView: View {
                 }
             }
             .fontWeight(.semibold)
+            // Never cut short: "Undo" came out as "…". The message gives way first.
+            .fixedSize()
             .padding(.horizontal, 12)
             .frame(height: 28)
             .background(.white.opacity(0.16), in: .capsule)

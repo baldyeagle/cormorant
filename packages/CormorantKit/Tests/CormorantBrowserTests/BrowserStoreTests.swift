@@ -262,6 +262,36 @@ struct BrowserStoreTests {
         withExtendedLifetime(server) {}
     }
 
+    @Test func aDuplicateIsSwitchedToWithItsTabsHistoryAndZoom() async throws {
+        let server = try FixtureServer(html: "<!doctype html><title>Fixture page</title><p>Hello")
+        let (store, _, files) = try Self.makeStore()
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        store.newTab()
+        let session = try await Self.open(server.url.appending(path: "one"), in: store)
+        store.submit(server.url.appending(path: "two").absoluteString)
+        try await Self.until("the second page loads") {
+            session.webView.url?.path() == "/two" && !session.isLoading && session.webView.canGoBack
+        }
+        session.zoomIn()
+        #expect(session.pageZoom > 1)
+        let original = try #require(store.activeTab)
+
+        let copyID = try #require(store.duplicate(original.id))
+        #expect(store.state.activeTabID == copyID)
+        #expect(store.tabs.count == 2)
+        let copy = try #require(store.activeSession)
+        #expect(copy.tabID == copyID && copy !== session)
+        try await Self.until("the copy loads with its history") {
+            copy.webView.url?.path() == "/two" && !copy.isLoading && copy.webView.canGoBack
+        }
+        #expect(copy.webView.backForwardList.backItem?.url.path() == "/one")
+        #expect(copy.pageZoom == session.pageZoom)
+        // The original keeps its own page.
+        #expect(session.webView.url?.path() == "/two")
+        withExtendedLifetime(server) {}
+    }
+
     /// As a Mac's ⌘-click: the link opens in a background tab and this page stays where it is.
     @Test func aClickTheChromeTakesForANewTabOpensOneBehind() async throws {
         let server = try FixtureServer(html: "<!doctype html><title>Fixture page</title><a href=\"/next\">Next</a>")

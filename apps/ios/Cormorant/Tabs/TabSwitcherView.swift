@@ -652,7 +652,7 @@ private struct BarButton: View {
 }
 
 /// A card's long-press menu: Pin Tab (not in Incognito), Add to Folder (not in Incognito), Remove from
-/// Folder (in one), Move to Space (with more than one Space), and Close Tab. VoiceOver gets Pin, the
+/// Folder (in one), Move to Space (with more than one Space), Duplicate Tab (on a web page) and Close Tab. VoiceOver gets Pin, the
 /// folder choices and each move as actions of their own.
 private struct CardMenu: ViewModifier {
     @Environment(BrowserStore.self) private var store
@@ -683,6 +683,9 @@ private struct CardMenu: ViewModifier {
                     Button("Split with Current Tab", systemImage: "rectangle.split.1x2") {
                         if store.split(with: tab.id, beside: current) { dismiss() }
                     }
+                }
+                if store.canDuplicate(tab.id) {
+                    Button("Duplicate Tab", systemImage: "plus.square.on.square") { store.duplicate(tab.id) }
                 }
                 Button("Close Tab", systemImage: "xmark", role: .destructive, action: onClose)
             }

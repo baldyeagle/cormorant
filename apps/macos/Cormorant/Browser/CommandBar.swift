@@ -285,10 +285,14 @@ struct CommandBar: View {
         // What the text itself does comes first, so ↩ always does it.
         switch query == nil ? nil : AddressResolver.resolve(text, engine: store.settings.searchEngine) {
         case .navigate(let url):
-            // A tab already there, to switch to rather than open the page again.
-            if let tab = AddressPanel.openTab(on: url, in: store, tabsFromEverySpace: true) {
-                top = [.tab(tab)]
-                tabs.removeAll { $0.id == Row.tab(tab).id }
+            // ↩ goes there as asked: ⌘T in a new tab (⌘↩ one in the background), ⌘L in this one. A tab
+            // already on the page is next, to switch to instead (not the one in front: that's where
+            // ⌘T came from). A blank pane (Add Split View) takes that tab first: it's what it's for.
+            let open = AddressPanel.openTab(on: url, in: store, tabsFromEverySpace: true)
+                .flatMap { $0.id == store.state.activeTabID ? nil : $0 }
+            if let open {
+                top = store.activeBlankPane == nil ? [.open(url), .tab(open)] : [.tab(open), .open(url)]
+                tabs.removeAll { $0.id == Row.tab(open).id }
             } else {
                 top = [.open(url)]
             }

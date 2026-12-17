@@ -213,6 +213,43 @@ import Testing
         state.rename(a.id, to: "")
         #expect(state.tab(a.id)?.displayTitle == "Next")
     }
+
+    @Test func aDuplicateIsListedUnderItsTabInItsFolderAndAPinsIsAnOrdinaryTab() throws {
+        var (state, a, b, c, d) = home()
+        let made = state.newFolder(with: c.id, name: "Trip", now: t0)
+        let folder = try #require(made)
+        state.addToFolder(a.id, folder.id)
+
+        let r1 = state.duplicateTab(c.id)
+        let copyOfC = try #require(r1)
+        #expect(copyOfC.url == c.url)
+        #expect(copyOfC.title == "C")
+        #expect(copyOfC.folderID == folder.id)
+        #expect(state.activeTabID == copyOfC.id)
+        #expect(shape(state.listedItems(inSpace: Space.defaultID)) == ["D", "Trip[C,C,A]", "B"])
+
+        let r2 = state.duplicateTab(b.id)
+        let copyOfB = try #require(r2)
+        #expect(copyOfB.folderID == nil)
+        #expect(shape(state.listedItems(inSpace: Space.defaultID)) == ["D", "Trip[C,C,A]", "B", "B"])
+
+        // A pin's copy is an ordinary tab, listed first, and the pin stays as it was.
+        let pinned = state.pin(tabID: d.id)
+        #expect(pinned)
+        let r3 = state.duplicateTab(d.id)
+        let copyOfD = try #require(r3)
+        #expect(!copyOfD.isPinned)
+        #expect(copyOfD.folderID == nil)
+        #expect(state.tab(d.id)?.isPinned == true)
+        #expect(state.listedTabs(inSpace: Space.defaultID).first?.id == copyOfD.id)
+
+        // Nothing to copy: an unknown tab, or one with no page.
+        let unknown = state.duplicateTab(UUID())
+        #expect(unknown == nil)
+        let blank = state.openTab(url: nil)
+        let blankCopy = state.duplicateTab(blank.id)
+        #expect(blankCopy == nil)
+    }
 }
 
 @Suite struct FolderReviewTests {

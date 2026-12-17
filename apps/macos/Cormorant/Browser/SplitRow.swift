@@ -105,6 +105,9 @@ private struct SplitChip: View {
         .contextMenu {
             SplitMenu(store: store, tabID: tab.id)
             Divider()
+            if store.canDuplicate(tab.id) {
+                Button("Duplicate Tab") { store.duplicate(tab.id) }
+            }
             Button("Close Tab") { store.close(tab.id) }
             Button("Close Split View and Its \(panes) Tabs") { store.closeSplit(split.id) }
         }

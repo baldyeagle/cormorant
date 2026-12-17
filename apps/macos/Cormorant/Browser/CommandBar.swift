@@ -99,6 +99,8 @@ struct CommandBar: View {
         .onChange(of: text) { old, new in textDidChange(from: old, to: new) }
         .onChange(of: query) {
             selectedIndex = firstSelection
+            // Rows coming up under a still pointer aren't chosen by it.
+            pointerWhenChosen = NSEvent.mouseLocation
             // An open folder the text no longer finds closes, so it isn't left on screen unseen.
             if let openFolderID, !sections.flatMap(\.rows).contains(where: { $0.folderID == openFolderID }) { self.openFolderID = nil }
         }
@@ -106,6 +108,7 @@ struct CommandBar: View {
         .task(id: query) { await lookUp() }
         // An open live folder counts as on screen, so an old list refreshes while it's open here.
         .onChange(of: openFolderID) { old, new in
+            pointerWhenChosen = NSEvent.mouseLocation
             if let old, store.state.liveFolder(old) != nil { liveFolders?.setOnScreen(old, false) }
             if let new, store.state.liveFolder(new) != nil { liveFolders?.setOnScreen(new, true) }
         }
@@ -275,13 +278,10 @@ struct CommandBar: View {
 
     private var sections: [Section] {
         if mode == .editAddress, query == nil {
-            let paste = NSPasteboard.general.availableType(from: [.URL, .string]) == nil ? [] : [Row.pasteAndGo]
-            // Under Paste and Go, which ⌘L ↓ ↩ already reaches.
-            let copy = hasPageToCopy ? PageCommand.allCases.map(Row.command) : []
             let host = store.activeTab?.url?.host().map { $0.replacing(/^www\./, with: "") }
             let here = store.activeTab?.url.flatMap(BrowsingHistory.key(for:))
             let site = sitePages.filter { $0.key != here }.prefix(6).map(Row.page)
-            return [Section(title: nil, rows: paste + copy), Section(title: host, rows: Array(site))].filter { !$0.rows.isEmpty }
+            return [Section(title: nil, rows: pageActions), Section(title: host, rows: Array(site))].filter { !$0.rows.isEmpty }
         }
         let shown = AddressPanel.shown(for: query, lookup: lookup, in: store, liveFolders: liveFolders, tabsFromEverySpace: true)
         var top: [Row] = []
@@ -317,8 +317,10 @@ struct CommandBar: View {
         case nil:
             break
         }
-        // After what the text itself does, so ↩ still does that.
-        let commands = hasPageToCopy ? PageCommand.matching(query).map(Row.command) : []
+        // After what the text itself does, so ↩ still does that. On this tab with nothing typed, Paste
+        // and Go and the copies first.
+        let commands = query == nil && mode == .command ? pageActions
+            : hasPageToCopy ? PageCommand.matching(query).map(Row.command) : []
         return [
             Section(title: nil, rows: top + commands),
             Section(title: "Folders", rows: folders),
@@ -328,6 +330,13 @@ struct CommandBar: View {
             Section(title: "Recently closed", rows: shown.closed.map(Row.closed)),
             Section(title: "Search", rows: searches.map(Row.search)),
         ].filter { !$0.rows.isEmpty }
+    }
+
+    /// With this tab's address untouched: Paste and Go, then copying its link (under it, so Open
+    /// Command Bar ↓ ↩ reaches Paste and Go).
+    private var pageActions: [Row] {
+        let paste = NSPasteboard.general.availableType(from: [.URL, .string]) == nil ? [] : [Row.pasteAndGo]
+        return paste + (hasPageToCopy ? PageCommand.allCases.map(Row.command) : [])
     }
 
     /// A page is on screen to copy the link of.

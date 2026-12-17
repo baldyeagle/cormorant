@@ -111,7 +111,7 @@ final class DevBridgeTools {
                 return [.json(activeTabSummary())]
             },
 
-            Tool(name: "close_tab", description: "Closes a tab (the active one by default), as ⌘W does.", properties: [
+            Tool(name: "close_tab", description: "Closes a tab (the active one by default), as Close Tab does.", properties: [
                 "tabID": ["type": "string"],
             ]) { [unowned self] arguments in
                 let store = bridge.store
@@ -171,7 +171,7 @@ final class DevBridgeTools {
             },
 
             Tool(name: "sidebar", description: """
-                Shows or hides the sidebar (⌘S), or with it hidden, slides it out over the page as pointing at \
+                Shows or hides the sidebar (Show/Hide Sidebar), or with it hidden, slides it out over the page as pointing at \
                 the window's left edge does (peek) and back (unpeek).
                 """, properties: [
                     "state": ["type": "string", "enum": ["shown", "hidden", "peek", "unpeek"]],
@@ -352,7 +352,7 @@ final class DevBridgeTools {
             Tool(name: "press_key", description: """
                 Presses one key (with modifiers) in the key window (or a given window), fed to the app's own \
                 event queue: Return, Tab, the arrows (to move through a suggestions list), Escape, or a \
-                character with ⌘ for a shortcut (⌘ shortcuts go through the menu bar, so need the app active). \
+                character with ⌘ for a shortcut (⌘ shortcuts go through the menu bar, Open Command Bar's through the app's key monitor, so need the app active). \
                 Keys go to a menu that's up before the key window, as a menu takes the keyboard.
                 """, properties: [
                     "key": ["type": "string", "description": "\(DevBridgeWindows.namedKeys.keys.sorted().joined(separator: ", ")), or one character"],

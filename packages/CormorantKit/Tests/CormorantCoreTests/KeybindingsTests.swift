@@ -106,6 +106,8 @@ import Testing
         #expect(Keybindings.refusal(of: combo("left", [.command, .option]), for: .back) == nil)
         #expect(Keybindings.refusal(of: combo("e", .control), for: .newTab) != nil)
         #expect(Keybindings.refusal(of: combo("return", .command), for: .newTab) != nil)
+        // ⇧⌘3 is a screenshot, so ⇧⌘ can't switch Spaces.
+        #expect(Keybindings.refusal(of: combo("1", [.command, .shift]), for: .switchToSpace) != nil)
     }
 
     @Test func invisibleKeysAreNoKeys() {

@@ -86,7 +86,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               let press = KeyCombo(event),
               store.settings.keybindings.command(for: press) == .openCommandBar else { return false }
         if event.isARepeat { return true }
-        guard NSApp.modalWindow == nil, NSApp.windows.allSatisfy({ $0.attachedSheet == nil }) else { return false }
+        // Over a dialog, nothing: taken, so the menu item doesn't open the bar under it either.
+        guard NSApp.modalWindow == nil, NSApp.windows.allSatisfy({ $0.attachedSheet == nil }) else { return true }
         commands.toggleEditingAddress(in: store)
         return true
     }

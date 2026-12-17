@@ -154,6 +154,7 @@ final class ShortcutEditor {
             stoppedByClick = nil
             return
         }
+        stoppedByClick = nil
         stop()
         recording = command
         ShortcutRecording.isActive = true

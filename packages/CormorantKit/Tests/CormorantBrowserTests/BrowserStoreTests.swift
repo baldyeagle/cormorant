@@ -368,6 +368,141 @@ struct BrowserStoreTests {
         withExtendedLifetime(server) {}
     }
 
+    /// The Mac's: downloads go into a folder other apps download into too, so the list is the browser's
+    /// own downloads, kept across a relaunch, each for as long as its file is still there.
+    @Test func aSharedDownloadsFolderListsOnlyTheBrowsersOwnDownloads() async throws {
+        let server = try FixtureServer(html: "<!doctype html><a href=\"/notes.txt\">Notes</a>",
+                                       files: ["/notes.txt": .init(contentType: "text/plain", body: Data("Notes".utf8),
+                                                                   headers: ["Content-Disposition": "attachment"])])
+        let (store, _, files) = try Self.makeStore(handoffs: [], recordsDownloads: true)
+        defer { Self.end(store, files: files) }
+        let folder = files.directory.appending(path: "Downloads", directoryHint: .isDirectory)
+        try Data("someone else's".utf8).write(to: folder.appending(path: "other.pdf"))
+        store.downloads.reload()
+        #expect(store.downloads.listed.isEmpty)
+        await store.launch()
+        let session = try await Self.open(server.url.appending(path: "page"), in: store)
+
+        _ = try await session.webView.evaluateJavaScript("document.links[0].click(), true")
+        try await Self.until("notes.txt to download") {
+            store.downloads.listed.contains { $0.filename == "notes.txt" && $0.status == .finished }
+        }
+        #expect(store.downloads.listed.map(\.filename) == ["notes.txt"])
+        #expect(try Data(contentsOf: folder.appending(path: "notes.txt")) == Data("Notes".utf8))
+        // Nothing of the browser's is left in the folder but the file.
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.path(percentEncoded: false)).sorted()
+                == ["notes.txt", "other.pdf"])
+
+        let relaunched = DownloadCenter(directory: folder, handoffs: [], recordURL: Self.downloadRecord(in: files))
+        #expect(relaunched.listed.map(\.filename) == ["notes.txt"])
+        #expect(relaunched.listed.first?.sourceURL?.path() == "/notes.txt")
+
+        try FileManager.default.removeItem(at: folder.appending(path: "notes.txt"))
+        relaunched.reload()
+        #expect(relaunched.listed.isEmpty)
+        // Gone from the record too: a new file of that name later isn't taken for it.
+        try Data("new".utf8).write(to: folder.appending(path: "notes.txt"))
+        #expect(DownloadCenter(directory: folder, handoffs: [], recordURL: Self.downloadRecord(in: files)).listed.isEmpty)
+        withExtendedLifetime(server) {}
+    }
+
+    /// Downloads an earlier version left in a folder of its own move into the shared one, beside what's
+    /// there, and are listed.
+    @Test func earlierDownloadsMoveIntoTheSharedFolder() throws {
+        let directory = URL.temporaryDirectory.appending(path: "cormorant-downloads-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let old = directory.appending(path: "Documents", directoryHint: .isDirectory)
+        let folder = directory.appending(path: "Downloads", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: old.appending(path: "Subfolder"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: old.appending(path: "report.pdf"))
+        try Data("hidden".utf8).write(to: old.appending(path: ".hidden"))
+        try Data("theirs".utf8).write(to: folder.appending(path: "report.pdf"))
+        let record = directory.appending(path: "downloads.json")
+
+        let downloads = DownloadCenter(directory: folder, handoffs: [], recordURL: record)
+        downloads.takeFiles(from: old)
+
+        #expect(downloads.listed.map(\.filename) == ["report (2).pdf"])
+        #expect(try Data(contentsOf: folder.appending(path: "report (2).pdf")) == Data("old".utf8))
+        #expect(try Data(contentsOf: folder.appending(path: "report.pdf")) == Data("theirs".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: old.path(percentEncoded: false)).sorted() == [".hidden", "Subfolder"])
+        #expect(DownloadCenter(directory: folder, handoffs: [], recordURL: record).listed.map(\.filename) == ["report (2).pdf"])
+    }
+
+    /// The Mac's chosen download folder: what was downloaded before stays listed where it is, and a
+    /// folder that can't be read for now (its access gone, its drive away) hides its files rather than
+    /// forgetting them.
+    @Test func changingTheDownloadFolderKeepsEarlierDownloadsListed() throws {
+        let directory = URL.temporaryDirectory.appending(path: "cormorant-downloads-\(UUID().uuidString)", directoryHint: .isDirectory)
+        let first = directory.appending(path: "First", directoryHint: .isDirectory)
+        let second = directory.appending(path: "Second", directoryHint: .isDirectory)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: first.path(percentEncoded: false))
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let old = directory.appending(path: "Old", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        let record = directory.appending(path: "downloads.json")
+        let downloads = DownloadCenter(directory: first, handoffs: [], recordURL: record)
+        try Data("a".utf8).write(to: old.appending(path: "a.txt"))
+        downloads.takeFiles(from: old)
+
+        downloads.changeDirectory(to: second)
+        try Data("b".utf8).write(to: old.appending(path: "b.txt"))
+        downloads.takeFiles(from: old)
+
+        #expect(try Data(contentsOf: second.appending(path: "b.txt")) == Data("b".utf8))
+        #expect(Set(downloads.listed.map(\.fileURL.lastPathComponent)) == ["a.txt", "b.txt"])
+        #expect(Set(DownloadCenter(directory: second, handoffs: [], recordURL: record).listed.map(\.filename)) == ["a.txt", "b.txt"])
+
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: first.path(percentEncoded: false))
+        downloads.reload()
+        #expect(downloads.listed.map(\.filename) == ["b.txt"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: first.path(percentEncoded: false))
+        downloads.reload()
+        #expect(Set(downloads.listed.map(\.filename)) == ["a.txt", "b.txt"])
+    }
+
+    /// A file another app puts where a download was, while the browser isn't running, isn't taken for
+    /// the download.
+    @Test func aNewFileWhereADownloadWasIsntListed() throws {
+        let directory = URL.temporaryDirectory.appending(path: "cormorant-downloads-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let old = directory.appending(path: "Old", directoryHint: .isDirectory)
+        let folder = directory.appending(path: "Downloads", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        try Data("ours".utf8).write(to: old.appending(path: "invoice.pdf"))
+        let record = directory.appending(path: "downloads.json")
+        DownloadCenter(directory: folder, handoffs: [], recordURL: record).takeFiles(from: old)
+
+        try FileManager.default.removeItem(at: folder.appending(path: "invoice.pdf"))
+        try Data("theirs".utf8).write(to: folder.appending(path: "invoice.pdf"))
+
+        #expect(DownloadCenter(directory: folder, handoffs: [], recordURL: record).listed.isEmpty)
+    }
+
+    /// A downloads record that can't be read is set aside, not saved over by the next download.
+    @Test func anUnreadableDownloadsRecordIsSetAside() throws {
+        let directory = URL.temporaryDirectory.appending(path: "cormorant-downloads-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let old = directory.appending(path: "Old", directoryHint: .isDirectory)
+        let folder = directory.appending(path: "Downloads", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        let record = directory.appending(path: "downloads.json")
+        try Data("not a record".utf8).write(to: record)
+
+        let downloads = DownloadCenter(directory: folder, handoffs: [], recordURL: record)
+        try Data("a".utf8).write(to: old.appending(path: "a.txt"))
+        downloads.takeFiles(from: old)
+
+        #expect(downloads.listed.map(\.filename) == ["a.txt"])
+        let aside = try FileManager.default.contentsOfDirectory(atPath: directory.path(percentEncoded: false))
+            .filter { $0.hasPrefix("downloads.unreadable-") }
+        #expect(aside.count == 1)
+        #expect(try Data(contentsOf: directory.appending(path: aside[0])) == Data("not a record".utf8))
+    }
+
     /// A page that changes its own address while the app is in the background has its history written
     /// then: no debounced save is coming for it, as one does while the app is active.
     @Test func anAddressChangedInTheBackgroundLeavesNothingUnsaved() async throws {
@@ -393,7 +528,7 @@ struct BrowserStoreTests {
     }
 
     private static func makeStore(handoffs: Set<DownloadHandoff> = [.walletPass, .calendar, .arModel], localFiles: Bool = false,
-                                  inbox: SharedInbox? = nil) throws
+                                  recordsDownloads: Bool = false, inbox: SharedInbox? = nil) throws
         -> (BrowserStore, TestPlatform, Files) {
         let directory = URL.temporaryDirectory.appending(path: "cormorant-browser-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
         let suite = "dev.baldyeagle.cormorant.browser-tests.\(UUID().uuidString)"
@@ -411,13 +546,17 @@ struct BrowserStoreTests {
             focusFilter: FocusFilterSettings(defaults: defaults, systemFilterSpace: nil),
             inbox: inbox,
             spacesSummary: nil,
-            downloads: DownloadCenter(directory: directory.appending(path: "Downloads", directoryHint: .isDirectory), handoffs: handoffs),
+            downloads: DownloadCenter(directory: directory.appending(path: "Downloads", directoryHint: .isDirectory), handoffs: handoffs,
+                                      recordURL: recordsDownloads ? directory.appending(path: "downloads.json") : nil),
             localFiles: localFiles ? LocalFiles(fileURL: directory.appending(path: "local-files.json"),
                                                 copies: directory.appending(path: "Opened Files", directoryHint: .isDirectory)) : nil,
             platform: platform
         )
         return (store, platform, Files(suite: suite, directory: directory))
     }
+
+    /// Where `makeStore(recordsDownloads: true)` keeps its downloads' record.
+    private static func downloadRecord(in files: Files) -> URL { files.directory.appending(path: "downloads.json") }
 
     private static func end(_ store: BrowserStore, files: Files) {
         store.terminateForTesting()

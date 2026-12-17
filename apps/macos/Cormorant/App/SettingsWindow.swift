@@ -4,7 +4,7 @@ import SwiftUI
 
 /// The Settings window's pages, in its sidebar's order.
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, search, tabs, sync, liveFolders
+    case general, search, tabs, shortcuts, sync, liveFolders
 
     var id: Self { self }
 
@@ -13,6 +13,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "General"
         case .search: "Search"
         case .tabs: "Tabs"
+        case .shortcuts: "Shortcuts"
         case .sync: "Sync"
         case .liveFolders: "Live Folders"
         }
@@ -23,6 +24,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "gearshape.fill"
         case .search: "magnifyingglass"
         case .tabs: "square.on.square"
+        case .shortcuts: "command"
         case .sync: "icloud.fill"
         case .liveFolders: "folder.fill"
         }
@@ -33,6 +35,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: Color(red: 0.557, green: 0.557, blue: 0.576)
         case .search: Color(red: 0, green: 0.533, blue: 1)
         case .tabs: Color(red: 0.949, green: 0.443, blue: 0.11)
+        case .shortcuts: Color(red: 0.388, green: 0.435, blue: 0.51)
         case .sync: Color(red: 0.369, green: 0.361, blue: 0.902)
         case .liveFolders: Color(red: 0.039, green: 0.608, blue: 0.659)
         }
@@ -74,6 +77,7 @@ struct SettingsWindow: View {
                 case .general: GeneralSettings(downloads: store.downloads)
                 case .search: SearchSettings(settings: store.settings)
                 case .tabs: TabsSettings(store: store)
+                case .shortcuts: ShortcutsSettings(settings: store.settings)
                 case .sync: SyncSettings(store: store)
                 case .liveFolders: LiveFoldersSettings(store: store)
                 }

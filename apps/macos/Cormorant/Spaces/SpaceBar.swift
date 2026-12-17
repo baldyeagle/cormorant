@@ -46,7 +46,7 @@ struct SpaceButton: View {
     @ViewBuilder private var menu: some View {
         if !isActive {
             Button("Switch to \(space.name)") { store.switchToSpace(space.id) }
-                .keyboardShortcut(index < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .control) : nil)
+                .keyboardShortcut(store.settings.keybindings.spaceShortcut(at: index))
             Divider()
         }
         Button("Edit Space…") { commands.spaceEditor = .edit(space.id) }
@@ -58,7 +58,7 @@ struct SpaceButton: View {
         .disabled(space.id == Space.defaultID)
         Divider()
         Button("New Space…") { commands.spaceEditor = .new }
-            .keyboardShortcut("n", modifiers: [.control, .shift])
+            .keyboardShortcut(store.settings.keybindings.shortcut(.newSpace))
     }
 }
 
@@ -74,7 +74,7 @@ struct NewSpaceButton: View {
         }
         .buttonStyle(.borderless)
         .frame(width: 28, height: 28)
-        .help("New Space ⌃⇧N")
+        .help(["New Space", store.settings.keybindings.symbols(for: .newSpace)].compactMap(\.self).joined(separator: " "))
         .accessibilityLabel("New Space")
         .popover(item: commands.spaceEditor({ $0 == .new }, presents: presentsEditor), arrowEdge: .top) { target in
             SpaceEditor(target: target, store: store, commands: commands)

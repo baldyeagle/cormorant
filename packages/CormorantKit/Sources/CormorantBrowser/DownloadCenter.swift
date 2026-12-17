@@ -10,6 +10,11 @@ import WebKit
 /// `LSSupportsOpeningDocumentsInPlace`), so the folder is the list: finished downloads are read back
 /// from it at launch, and deleting one deletes its file.
 ///
+/// On a Mac they go into the user's own Downloads folder, which other apps download into too, so the
+/// folder isn't the list there: a record of the browser's own downloads is (`recordURL`), each listed
+/// for as long as its file is still where it was saved, and the folder can be changed
+/// (`changeDirectory(to:)`).
+///
 /// Wallet passes, calendar files and AR models are handed off instead, as Safari does (`Handoff`):
 /// written to a temporary folder, never listed, and given to the browser to show the system's viewer
 /// for. If that can't take them, the browser keeps them as ordinary downloads (`keep(_:)`).
@@ -71,7 +76,8 @@ public final class DownloadCenter {
     public private(set) var items: [Item] = []
     /// What the Downloads list shows: everything but files on their way to a system sheet.
     public var listed: [Item] { items.filter { $0.handoff == nil } }
-    let directory: URL
+    /// Where finished downloads go.
+    public private(set) var directory: URL
     @ObservationIgnored var onEvent: ((Event) -> Void)?
     /// A web view on a profile's website data (nil: the default profile's) to ask for a download
     /// again with; nil if the profile is gone.
@@ -89,25 +95,69 @@ public final class DownloadCenter {
     public var hasActiveDownloads: Bool { listed.contains { $0.status == .downloading } }
 
     private static let handoffDirectory = URL.temporaryDirectory.appending(path: "Handoffs")
-    /// Downloads in progress, hidden from the list and from Files until they finish.
-    private var incomingDirectory: URL { directory.appending(path: ".incoming", directoryHint: .isDirectory) }
+    /// Downloads in progress, hidden from the list and from Files (or Finder) until they finish. In a
+    /// folder that isn't only ours, named so it can't be another app's.
+    private var incomingDirectory: URL { directory.appending(path: incomingName, directoryHint: .isDirectory) }
+    private var incomingName: String { recordURL == nil ? ".incoming" : ".Cormorant Incoming" }
 
     /// The kinds of file handed to a system viewer rather than listed; others are downloads like any.
     private let handoffs: Set<Handoff>
 
-    public init(directory: URL = URL.documentsDirectory, handoffs: Set<Handoff> = [.walletPass, .calendar, .arModel]) {
+    /// Where the list of the browser's own downloads is kept when `directory` isn't only theirs; nil
+    /// when the folder is the list.
+    let recordURL: URL?
+    /// The finished downloads `recordURL` lists, files gone or not.
+    @ObservationIgnored private var recorded: [Record] = []
+    /// False when an unreadable record couldn't be set aside: it's never saved over.
+    @ObservationIgnored private var canSaveRecord = true
+
+    /// A finished download, as `recordURL` keeps it.
+    struct Record: Codable, Equatable {
+        var id: UUID
+        var file: URL
+        /// The file's number on its volume when it was recorded: a file put at the same path later
+        /// (by another app, while this one wasn't looking) has another, and isn't taken for it.
+        var fileNumber: UInt64?
+        var sourceURL: URL?
+        var startedAt: Date
+        var profileID: UUID?
+    }
+
+    /// The file's number on its volume (its inode), which a rename or move within the volume keeps.
+    private static func fileNumber(of attributes: [FileAttributeKey: Any]) -> UInt64? {
+        (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+    }
+
+    /// `recordURL`: given, the list is the downloads made here (and those `takeFiles(from:)` moved
+    /// in) rather than everything in `directory`.
+    public init(directory: URL = URL.documentsDirectory, handoffs: Set<Handoff> = [.walletPass, .calendar, .arModel],
+                recordURL: URL? = nil) {
         self.directory = directory
         self.handoffs = handoffs
+        self.recordURL = recordURL
         delegate.center = self
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Left by downloads the app was killed during: they won't finish now.
         try? FileManager.default.removeItem(at: incomingDirectory)
+        if let recordURL, FileManager.default.fileExists(atPath: recordURL.path(percentEncoded: false)) {
+            do {
+                recorded = try JSONDecoder().decode([Record].self, from: Data(contentsOf: recordURL))
+            } catch {
+                // Set aside rather than saved over, as the browser's state is: the list starts again.
+                Logger.app.error("Couldn't read the downloads list: \(error.localizedDescription, privacy: .public)")
+                let aside = recordURL.deletingPathExtension()
+                    .appendingPathExtension("unreadable-\(Int(Date.now.timeIntervalSince1970)).json")
+                if (try? FileManager.default.moveItem(at: recordURL, to: aside)) == nil { canSaveRecord = false }
+            }
+        }
         reload()
     }
 
     /// Reads the folder back: files someone added or removed in the Files app show up (or go) here.
-    /// Downloads in progress and failed ones stay as they are.
+    /// Downloads in progress and failed ones stay as they are. With a record, only its files are
+    /// listed, and those no longer in the folder (deleted, renamed, moved away) are dropped from it.
     public func reload() {
+        if recordURL != nil { return reloadRecorded() }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .creationDateKey, .fileSizeKey]
         let files = (try? FileManager.default.contentsOfDirectory(
             at: directory, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])) ?? []
@@ -128,6 +178,92 @@ public final class DownloadCenter {
             finished.append(item)
         }
         items = (items.filter { $0.status != .finished } + finished).sorted { $0.startedAt > $1.startedAt }
+    }
+
+    private func reloadRecorded() {
+        var finished: [Item] = []
+        let kept = recorded.filter { record in
+            let file = record.file
+            // A folder that can't be read (one chosen before whose access is gone, a drive that's not
+            // plugged in) says nothing about which files are gone: kept, but not listed.
+            guard FileManager.default.isReadableFile(atPath: file.deletingLastPathComponent().path(percentEncoded: false))
+            else { return true }
+            // Asked of the file system, not the URL, which keeps what it read the last time.
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false)),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  record.fileNumber == nil || record.fileNumber == Self.fileNumber(of: attributes) else { return false }
+            let size = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            finished.append(Item(id: record.id, filename: file.lastPathComponent, fileURL: file, hasFile: true, sourceURL: record.sourceURL,
+                                 status: .finished, receivedBytes: size, expectedBytes: size, startedAt: record.startedAt,
+                                 profileID: record.profileID))
+            return true
+        }
+        if kept != recorded {
+            recorded = kept
+            saveRecord()
+        }
+        items = (items.filter { $0.status != .finished } + finished).sorted { $0.startedAt > $1.startedAt }
+    }
+
+    /// A finished download, onto the record (if there is one).
+    private func record(_ item: Item) {
+        guard recordURL != nil else { return }
+        let file = item.fileURL.standardizedFileURL
+        recorded.removeAll { $0.id == item.id || $0.file.standardizedFileURL == file }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: file.path(percentEncoded: false))
+        recorded.append(Record(id: item.id, file: file, fileNumber: attributes.flatMap(Self.fileNumber(of:)),
+                               sourceURL: item.sourceURL, startedAt: item.startedAt, profileID: item.profileID))
+        saveRecord()
+    }
+
+    private func saveRecord() {
+        guard let recordURL, canSaveRecord else { return }
+        do {
+            try FileManager.default.createDirectory(at: recordURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder().encode(recorded).write(to: recordURL, options: .atomic)
+        } catch {
+            Logger.app.error("Couldn't save the downloads list: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Downloads from now on go into `folder`. Those already made stay where they are, listed while
+    /// their folder can be read; one still going finishes in `folder` too, so the app keeps access to
+    /// the folder it started in until it has.
+    public func changeDirectory(to folder: URL) {
+        guard folder.standardizedFileURL != directory.standardizedFileURL else { return }
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        directory = folder
+        reload()
+    }
+
+    /// Moves every file in `folder` (not hidden ones, not folders) into `directory`, under its name or
+    /// the next free one, and lists it as a download: for downloads left where an earlier version kept
+    /// them. Files that can't be moved stay where they are.
+    public func takeFiles(from folder: URL) {
+        guard folder.standardizedFileURL != directory.standardizedFileURL else { return }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .creationDateKey]
+        let files = (try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])) ?? []
+        var moved = 0
+        for file in files {
+            guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            let reserved = Set(items.filter { $0.status == .downloading }.map(\.filename))
+            let name = DownloadNaming.unique(file.lastPathComponent) { candidate in
+                reserved.contains(candidate) || FileManager.default.fileExists(atPath: directory.appending(path: candidate).path)
+            }
+            let destination = directory.appending(path: name)
+            do {
+                try FileManager.default.moveItem(at: file, to: destination)
+            } catch {
+                Logger.app.error("Couldn't move an earlier download: \(error.localizedDescription, privacy: .public)")
+                continue
+            }
+            moved += 1
+            record(Item(id: UUID(), filename: name, fileURL: destination, hasFile: true, sourceURL: nil, status: .finished,
+                        receivedBytes: 0, expectedBytes: 0, startedAt: values.creationDate ?? .distantPast))
+        }
+        if moved > 0 { Logger.app.notice("Moved \(moved) earlier downloads") }
+        reload()
     }
 
     /// Takes over a download WebKit started (from a page's navigation or `startDownload`).
@@ -193,14 +329,25 @@ public final class DownloadCenter {
         let item = items.remove(at: index)
         active[id] = nil
         if deletingFile, item.hasFile { try? FileManager.default.removeItem(at: item.fileURL) }
+        if recorded.contains(where: { $0.id == id }) {
+            recorded.removeAll { $0.id == id }
+            saveRecord()
+        }
     }
 
     /// A download's unfinished file, with the folder of its own it was being written in.
     private func removePartial(_ file: URL) {
         let folder = file.deletingLastPathComponent().standardizedFileURL
         let parent = folder.deletingLastPathComponent().standardizedFileURL
-        if parent == incomingDirectory.standardizedFileURL || parent == Self.handoffDirectory.standardizedFileURL {
+        // The incoming folder by name: `directory` may have changed since the download started.
+        let isIncoming = parent.lastPathComponent == incomingName
+        if isIncoming || parent == Self.handoffDirectory.standardizedFileURL {
             try? FileManager.default.removeItem(at: folder)
+            // Nothing left of ours in someone else's folder once nothing's coming in.
+            if recordURL != nil, isIncoming,
+               (try? FileManager.default.contentsOfDirectory(atPath: parent.path(percentEncoded: false)))?.isEmpty == true {
+                try? FileManager.default.removeItem(at: parent)
+            }
         } else {
             try? FileManager.default.removeItem(at: file)
         }
@@ -286,6 +433,7 @@ public final class DownloadCenter {
             update(id) { $0.hasFile = false; $0.handoff = nil }
         }
         guard let item = items.first(where: { $0.id == id }) else { return }
+        if failure == nil, item.handoff == nil { record(item) }
         if failure == nil, item.handoff != nil {
             items.removeAll { $0.id == id }
             onEvent?(.handoff(item))
@@ -325,6 +473,11 @@ public final class DownloadCenter {
             return nil
         }
         discard(item)
+        var kept = item
+        kept.filename = name
+        kept.fileURL = file
+        kept.handoff = nil
+        record(kept)
         reload()
         return items.first { $0.fileURL.standardizedFileURL == file.standardizedFileURL }
     }

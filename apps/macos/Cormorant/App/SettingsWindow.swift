@@ -71,7 +71,7 @@ struct SettingsWindow: View {
         } detail: {
             Group {
                 switch navigation.page {
-                case .general: GeneralSettings()
+                case .general: GeneralSettings(downloads: store.downloads)
                 case .search: SearchSettings(settings: store.settings)
                 case .tabs: TabsSettings(store: store)
                 case .sync: SyncSettings(store: store)

@@ -149,8 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             focusFilter: FocusFilterSettings(defaults: .standard, systemFilterSpace: nil),
             inbox: nil,
             spacesSummary: nil,
-            // Passes, calendar files and models open from Finder like any download.
-            downloads: DownloadCenter(handoffs: []),
+            downloads: makeDownloads(),
             // Nil in a build with signing off (no iCloud entitlement): sync isn't offered there.
             syncCloud: syncs ? CloudKitSyncCloud() : nil,
             syncFileURL: .applicationSupportDirectory.appending(path: "Sync/sync-state.json"),
@@ -158,6 +157,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             localFiles: LocalFiles(fileURL: .applicationSupportDirectory.appending(path: "local-files.json")),
             platform: platform
         )
+    }
+
+    /// Downloads go into the user's Downloads folder or the one chosen in Settings (`DownloadLocation`),
+    /// listed from a record of the browser's own, since other apps download there too. Passes, calendar files and
+    /// models open from Finder like any download. Earlier versions kept downloads in the container's
+    /// Documents folder, which nothing else writes to: what's there moves into Downloads. Only in the
+    /// sandbox: a build with signing off has none, and its Documents folder is the user's own.
+    private func makeDownloads() -> DownloadCenter {
+        let downloads = DownloadCenter(directory: DownloadLocation.folder(), handoffs: [],
+                                       recordURL: .applicationSupportDirectory.appending(path: "downloads.json"))
+        // Both, to be sure it's the container's Documents and never the user's own.
+        if ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil,
+           URL.documentsDirectory.resolvingSymlinksInPath().path(percentEncoded: false).contains("/Library/Containers/") {
+            downloads.takeFiles(from: .documentsDirectory)
+        }
+        return downloads
     }
 }
 

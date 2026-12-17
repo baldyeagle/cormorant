@@ -122,9 +122,10 @@ private class PassThroughView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// The back/forward swipe over the page. Back slides the page off to the right, over a picture of the
-/// page before it; forward slides a picture of the next page in over it. Back on a tab's first page
-/// closes the tab, over a picture of the tab that will show. A circle rides beside the moving edge
+/// The back/forward swipe over the page, or over a split's pane (each has its own). Back slides the page
+/// off to the right, over a picture of the page before it; forward slides a picture of the next page in
+/// over it. Back on a tab's first page closes the tab, over a picture of the tab that will show (not in a
+/// pane). A circle rides beside the moving edge
 /// (`SwipeMark`), an arrow (an X where the swipe closes the tab) that fills in as letting go would go. WebKit's own swipe is off (`MacTabChrome`).
 final class PageSwipe {
     /// What the swipe needs of the tab on screen.
@@ -132,6 +133,11 @@ final class PageSwipe {
         let webView: WKWebView
         let pictures: BackForwardPictures
         let script: PageSwipeScript
+        /// Back on the tab's first page closes it; nil where it does nothing (a split's pane).
+        let closing: Closing?
+    }
+
+    struct Closing {
         /// The picture of the tab closing this one would show.
         let landing: () -> NSImage?
         let close: () -> Void
@@ -233,6 +239,9 @@ final class PageSwipe {
 
     private unowned let host: NSView
     private unowned let page: NSView
+    /// The page's corners, which the picture under it and the circle are clipped to: none in a pane,
+    /// which clips them itself.
+    private let cornerRadius: CGFloat
     private let target: () -> Target?
     private let restingFrame: () -> NSRect
     private let isOverPage: (NSEvent) -> Bool
@@ -257,10 +266,11 @@ final class PageSwipe {
     /// page now could be of the one that was left.
     var isCovering: Bool { cover != nil }
 
-    init(host: NSView, page: NSView, target: @escaping () -> Target?, restingFrame: @escaping () -> NSRect,
-         isOverPage: @escaping (NSEvent) -> Bool) {
+    init(host: NSView, page: NSView, cornerRadius: CGFloat = 10, target: @escaping () -> Target?,
+         restingFrame: @escaping () -> NSRect, isOverPage: @escaping (NSEvent) -> Bool) {
         self.host = host
         self.page = page
+        self.cornerRadius = cornerRadius
         self.target = target
         self.restingFrame = restingFrame
         self.isOverPage = isOverPage
@@ -329,10 +339,25 @@ final class PageSwipe {
         return true
     }
 
+    /// Pictures the page for a swipe back to it later, if the event is over it, unless the picture of where
+    /// the last swipe went is still up: the page under it may still be the one that was left.
+    func picturePage(for event: NSEvent, after delay: Duration = .zero) {
+        guard cover == nil, isOverPage(event) else { return }
+        target()?.pictures.takePicture(after: delay)
+    }
+
+    /// The event is over `view` itself, not something drawn over it (the sidebar, a bar, a toast).
+    static func isOver(_ view: NSView, _ event: NSEvent) -> Bool {
+        guard let content = view.window?.contentView else { return false }
+        let point = content.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        return content.hitTest(point)?.isDescendant(of: view) == true
+    }
+
     /// Puts the page back where it was, at once: the window lost focus, or a new gesture began. A swipe
     /// let go and still sliding off goes there now instead, rather than back.
     func cancel() {
         gesture = nil
+        swallowsMomentum = false
         guard let swipe else { return }
         if swipe.going { arrive(swipe) } else { tearDown() }
     }
@@ -356,9 +381,9 @@ final class PageSwipe {
         if back, webView.canGoBack {
             kind = .back
             image = target.pictures.picture(for: webView.backForwardList.backItem)
-        } else if back {
-            (kind, image) = (.close, target.landing())
-        } else if webView.canGoForward {
+        } else if back, let closing = target.closing {
+            (kind, image) = (.close, closing.landing())
+        } else if !back, webView.canGoForward {
             kind = .forward
             image = target.pictures.picture(for: webView.backForwardList.forwardItem)
         } else {
@@ -371,7 +396,7 @@ final class PageSwipe {
         let frame = restingFrame()
         let stage = PassThroughView(frame: frame)
         stage.wantsLayer = true
-        stage.layer?.cornerRadius = 10
+        stage.layer?.cornerRadius = cornerRadius
         stage.layer?.cornerCurve = .continuous
         stage.layer?.masksToBounds = true
         let picture = CALayer()
@@ -408,6 +433,7 @@ final class PageSwipe {
         }
         let dark = host.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
         let mark = MarkView(frame: frame, symbol: symbol, scale: host.window?.backingScaleFactor ?? 2, dark: dark)
+        mark.layer?.cornerRadius = cornerRadius
         host.addSubview(mark, positioned: .above, relativeTo: kind == .forward ? stage : page)
         mark.follow(pointer: pointer)
         swipe = Swipe(kind: kind, target: target, stage: stage, picture: picture, dim: dim, edge: edge, mark: mark)
@@ -512,7 +538,7 @@ final class PageSwipe {
         switch swipe.kind {
         case .back: webView.goBack()
         case .forward: webView.goForward()
-        case .close: swipe.target.close()
+        case .close: swipe.target.closing?.close()
         }
         Task { [weak self] in
             let deadline = ContinuousClock.now + .seconds(2)

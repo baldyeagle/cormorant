@@ -26,6 +26,8 @@ final class SplitPanesView: NSView {
     /// The toolbar for a pane's tab.
     var makeBar: (UUID) -> NSView = { _ in NSView() }
     var onResize: (_ splitID: UUID, _ fractions: [Double]?) -> Void = { _, _ in }
+    /// What the back/forward swipe over a pane needs of its tab; nil when it can't swipe now.
+    var swipeTarget: (UUID) -> PageSwipe.Target? = { _ in nil }
     var ringColor: NSColor = .controlAccentColor {
         didSet { for pane in paneViews.values { pane.ringColor = ringColor } }
     }
@@ -92,7 +94,8 @@ final class SplitPanesView: NSView {
         }
         for pane in new.panes {
             let view = paneViews[pane.tabID] ?? {
-                let view = PaneView(bar: makeBar(pane.tabID))
+                let view = PaneView(bar: makeBar(pane.tabID), tabID: pane.tabID,
+                                    swipeTarget: { [weak self] in self?.swipeTarget($0) })
                 addSubview(view)
                 paneViews[pane.tabID] = view
                 return view
@@ -153,6 +156,23 @@ final class SplitPanesView: NSView {
     func cancelCollapse() {
         motion?.done = nil
     }
+
+    /// The back/forward swipe of the pane at the point (the window's coordinates), if any.
+    func swipe(atWindowPoint point: NSPoint) -> PageSwipe? {
+        let local = convert(point, from: nil)
+        return paneViews.values.first { $0.frame.contains(local) }?.swipe
+    }
+
+    /// Puts every pane's page back where it was (`PageSwipe.cancel()`).
+    func cancelSwipes() {
+        for pane in paneViews.values { pane.swipe.cancel() }
+    }
+
+    #if DEBUG
+    /// The focused pane's page, which its swipe moves, for the dev bridge.
+    var focusedPage: NSView? { current?.focusedID.flatMap { paneViews[$0]?.page } }
+    var isSwiping: Bool { paneViews.values.contains { $0.swipe.isSwiping } }
+    #endif
 
     /// The tab whose pane shows the web view, if one does.
     func paneID(showing webView: WKWebView) -> UUID? {
@@ -352,26 +372,43 @@ final class SplitPanesView: NSView {
     }
 }
 
-/// One pane: its toolbar over its page, set in with rounded corners as the page is.
+/// One pane: its toolbar over its page, set in with rounded corners as the page is. Its page swipes
+/// back and forward on its own (`PageSwipe`).
 private final class PaneView: NSView {
     let bar: NSView
+    /// Holds the web view; the back/forward swipe slides it.
+    let page = NSView()
     private(set) var webView: WKWebView?
+    private(set) lazy var swipe = PageSwipe(
+        host: self, page: page, cornerRadius: 0,
+        target: { [unowned self] in
+            // Only for the web view this pane shows: one it's let go of may be on the page or in another pane.
+            swipeTarget(tabID).flatMap { $0.webView === webView && webView?.superview === page ? $0 : nil }
+        },
+        restingFrame: { [unowned self] in pageFrame },
+        isOverPage: { [unowned self] event in webView.map { PageSwipe.isOver($0, event) } ?? false })
     var isFocused = false {
         didSet { if isFocused != oldValue { updateColors() } }
     }
     var ringColor: NSColor = .controlAccentColor {
         didSet { if ringColor != oldValue { updateColors() } }
     }
+    private let tabID: UUID
+    private let swipeTarget: (UUID) -> PageSwipe.Target?
 
     static let barHeight: CGFloat = 30
 
-    init(bar: NSView) {
+    init(bar: NSView, tabID: UUID, swipeTarget: @escaping (UUID) -> PageSwipe.Target?) {
         self.bar = bar
+        self.tabID = tabID
+        self.swipeTarget = swipeTarget
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 10
         layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
+        page.wantsLayer = true
+        addSubview(page)
         addSubview(bar)
         updateColors()
     }
@@ -381,16 +418,19 @@ private final class PaneView: NSView {
     override var isFlipped: Bool { true }
 
     func show(_ newWebView: WKWebView) {
-        guard newWebView !== webView || newWebView.superview !== self else { return }
-        if webView?.superview === self { webView?.removeFromSuperview() }
+        guard newWebView !== webView || newWebView.superview !== page else { return }
+        if webView !== newWebView { swipe.cancel() }
+        if webView?.superview === page { webView?.removeFromSuperview() }
         webView = newWebView
-        newWebView.frame = pageFrame
-        addSubview(newWebView, positioned: .below, relativeTo: bar)
+        newWebView.frame = page.bounds
+        // Under the picture of where a swipe went, if one's up.
+        page.addSubview(newWebView, positioned: .below, relativeTo: nil)
     }
 
     /// Lets go of the web view, which another pane or the page may show next.
     func detach() {
-        if webView?.superview === self { webView?.removeFromSuperview() }
+        swipe.cancel()
+        if webView?.superview === page { webView?.removeFromSuperview() }
         webView = nil
     }
 
@@ -401,8 +441,10 @@ private final class PaneView: NSView {
     override func layout() {
         super.layout()
         bar.frame = NSRect(x: 0, y: 0, width: bounds.width, height: Self.barHeight)
+        if !swipe.isSwiping { page.frame = pageFrame }
+        swipe.placeCover()
         // A pane on its way out no longer sizes a web view another pane or the page has taken.
-        if webView?.superview === self { webView?.frame = pageFrame }
+        if webView?.superview === page { webView?.frame = page.bounds }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -414,6 +456,7 @@ private final class PaneView: NSView {
     private func updateColors() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            page.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
             let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             layer?.borderWidth = isFocused ? 2 : 0.5
             layer?.borderColor = isFocused ? ringColor.cgColor

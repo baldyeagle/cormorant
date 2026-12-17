@@ -99,7 +99,7 @@ final class DevBridge {
 protocol DevBridgePageArea: NSView {
     /// The active tab's web view, on screen.
     var shownWebView: WKWebView? { get }
-    /// The rounded view holding it, which the back/forward swipe moves.
+    /// The rounded view holding it (in a split, the focused pane's page), which the back/forward swipe moves.
     var pageView: NSView { get }
     var isSwiping: Bool { get }
     /// A sidebar tab dragged to the window point over the page: shows where it'd go (`perform` false)

@@ -93,10 +93,11 @@ struct BrowserWindow: View {
                 }
                 if let mode = barMode {
                     let pageWidth = proxy.size.width - pageLeading - 8
-                    let width = mode == .newTab ? min(860, pageWidth - 64) : min(720, proxy.size.width - 16)
-                    // ⌘T's over the middle of the page; ⌘L's out of the sidebar, where the host is.
-                    let place = CGPoint(x: mode == .newTab ? pageLeading + (pageWidth - width) / 2 : commands.showsSidebar ? 10 : 8,
-                                        y: mode == .newTab ? proxy.size.height * 0.16 : commands.showsSidebar ? titleBar + 6 : 8)
+                    let centered = mode != .editAddress
+                    let width = centered ? min(860, pageWidth - 64) : min(720, proxy.size.width - 16)
+                    // ⌘T's and Open Command Bar's over the middle of the page; a click on the host's out of the sidebar, where it is.
+                    let place = CGPoint(x: centered ? pageLeading + (pageWidth - width) / 2 : commands.showsSidebar ? 10 : 8,
+                                        y: centered ? proxy.size.height * 0.16 : commands.showsSidebar ? titleBar + 6 : 8)
                     let moved = barMove
                     CommandBar(mode: mode, store: store, dismiss: dismissBar)
                         .id(mode)
@@ -112,7 +113,7 @@ struct BrowserWindow: View {
                                 let y = min(max(place.y + moved.height + drag.translation.height, 8), proxy.size.height - 80)
                                 barMove = CGSize(width: x - place.x, height: y - place.y)
                             })
-                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: mode == .newTab ? .top : .topLeading)))
+                        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: centered ? .top : .topLeading)))
                 }
             }
             .animation(.easeOut(duration: 0.12), value: barMode)
@@ -133,7 +134,7 @@ struct BrowserWindow: View {
                 // bar puts it away and goes on to what was clicked.
                 if barMode != nil, !barFrame.contains(point) { dismissBar() }
             } sidebarReach: {
-                // Not under the ⌘T/⌘L bar, which a swipe would otherwise switch away from.
+                // Not under the command bar, which a swipe would otherwise switch away from.
                 guard barMode == nil else { return nil }
                 return commands.showsSidebar ? commands.sidebarWidth : peekIsOut ? commands.sidebarWidth + 8 : nil
             } swipedSidebar: { swiped in
@@ -162,7 +163,10 @@ struct BrowserWindow: View {
             if store.activeBlankPane == nil { commands.isEditingAddress = false }
         }
         .onChange(of: store.addressFocusRequest) {
-            if store.activeBlankPane != nil, !store.isComposingNewTab { commands.isEditingAddress = true }
+            if store.activeBlankPane != nil, !store.isComposingNewTab {
+                commands.addressBarMode = .editAddress
+                commands.isEditingAddress = true
+            }
         }
         .onChange(of: store.isComposingNewTab) { _, composing in
             if composing { commands.isEditingAddress = false }
@@ -210,7 +214,7 @@ struct BrowserWindow: View {
 
     private var barMode: CommandBar.Mode? {
         if store.isComposingNewTab { return .newTab }
-        return commands.isEditingAddress ? .editAddress : nil
+        return commands.isEditingAddress ? commands.addressBarMode : nil
     }
 
     private func dismissBar() {

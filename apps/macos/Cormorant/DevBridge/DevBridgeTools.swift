@@ -144,10 +144,10 @@ final class DevBridgeTools {
             },
 
             Tool(name: "command_bar", description: """
-                Opens the command bar (new_tab is ⌘T's, over the page; edit_address is ⌘L's, from the sidebar) or \
-                puts it away.
+                Opens the command bar (new_tab is ⌘T's, over the page; command is Open Command Bar's, over the page \
+                on this tab; edit_address is a click on the sidebar's address, from the sidebar) or puts it away.
                 """, properties: [
-                    "mode": ["type": "string", "enum": ["new_tab", "edit_address", "closed"]],
+                    "mode": ["type": "string", "enum": ["new_tab", "command", "edit_address", "closed"]],
                 ], required: ["mode"]) { [unowned self] arguments in
                 let store = bridge.store
                 let commands = bridge.commands
@@ -155,7 +155,11 @@ final class DevBridgeTools {
                 case "new_tab":
                     commands.isEditingAddress = false
                     store.newTab()
+                case "command":
+                    commands.isEditingAddress = false
+                    commands.editAddress(in: store, as: .command)
                 case "edit_address":
+                    commands.isEditingAddress = false
                     commands.editAddress(in: store)
                 case "closed":
                     store.cancelComposing()
@@ -640,7 +644,8 @@ final class DevBridgeTools {
 
     private func commandBarMode() -> String? {
         if bridge.store.isComposingNewTab { return "new_tab" }
-        return bridge.commands.isEditingAddress ? "edit_address" : nil
+        guard bridge.commands.isEditingAddress else { return nil }
+        return bridge.commands.addressBarMode == .command ? "command" : "edit_address"
     }
 
     private static func appearanceName(_ appearance: NSAppearance) -> String {

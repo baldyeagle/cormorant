@@ -4,13 +4,17 @@ import CormorantCore
 import CormorantLiveFolders
 import SwiftUI
 
-/// ⌘T's new tab, centered over the page, or ⌘L's edit of this tab's address, out of the sidebar:
+/// ⌘T's new tab, centered over the page; Open Command Bar's the same over this tab, its address in the
+/// field, as Arc's command bar; or a click on the sidebar's address, a smaller edit of it out of there:
 /// a field with what it would open listed under it, ↑↓ to choose, ↩ to open, ⌘↩ in the background.
 /// ⌘T lists the Space's pins, pinned folders and live folders first; a folder opens in place (→, ↩ or
 /// a click) to list its tabs or pull requests under it, and closes again with ←.
 struct CommandBar: View {
     enum Mode {
         case newTab
+        /// Over the page as ⌘T's, but on this tab: what's chosen opens here, not in a new tab.
+        case command
+        /// The drop-down from the sidebar's address.
         case editAddress
     }
 
@@ -24,9 +28,12 @@ struct CommandBar: View {
     @State private var completion: InlineCompletion?
     @State private var completionHosts: [String] = []
     @State private var lookup = AddressPanel.Lookup()
-    /// This site's pages, for ⌘L before anything's typed.
+    /// This site's pages, for the sidebar's drop-down before anything's typed.
     @State private var sitePages: [HistoryEntry] = []
     @State private var selectedIndex = 0
+    /// Where the pointer was when hovering last chose a row (or the bar opened): a row that comes up
+    /// or slides under a pointer that hasn't moved isn't chosen, or ↩ would open it, not what's typed.
+    @State private var pointerWhenChosen = NSEvent.mouseLocation
     /// The pinned folder or live folder open in the list, its tabs or pull requests under it.
     @State private var openFolderID: UUID?
     @FocusState private var fieldFocused: Bool
@@ -60,7 +67,7 @@ struct CommandBar: View {
                                         .padding(.leading, row.isInFolder ? 28 : 0)
                                         .id(row.id)
                                         .onTapGesture { open(row, inBackground: NSEvent.modifierFlags.contains(.command)) }
-                                        .onHover { if $0 { selectedIndex = index } }
+                                        .onHover { if $0 { hoverSelect(index) } }
                                 }
                             }
                         }
@@ -117,14 +124,14 @@ struct CommandBar: View {
 
     private func field(rows: [Row]) -> some View {
         HStack(spacing: 12) {
-            if mode == .newTab {
+            if isLarge {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(.secondary)
             }
-            TextField(mode == .newTab ? "Search or enter address" : "Address", text: $text, selection: $selection)
+            TextField(isLarge ? "Search or enter address" : "Address", text: $text, selection: $selection)
                 .textFieldStyle(.plain)
-                .font(.system(size: mode == .newTab ? 22 : 15))
+                .font(.system(size: isLarge ? 22 : 15))
                 .focused($fieldFocused)
                 .onKeyPress(.downArrow) {
                     selectedIndex = min(selectedIndex + 1, rows.count - 1)
@@ -159,20 +166,26 @@ struct CommandBar: View {
                 .onExitCommand(perform: dismiss)
         }
         .padding(.horizontal, 18)
-        .frame(height: mode == .newTab ? 60 : 48)
+        .frame(height: isLarge ? 60 : 48)
     }
+
+    /// ⌘T's size, over the page, rather than the sidebar's drop-down.
+    private var isLarge: Bool { mode != .editAddress }
+
+    /// On this tab, its address in the field to start.
+    private var editsAddress: Bool { mode != .newTab }
 
     private var footer: some View {
         HStack(spacing: 16) {
             switch mode {
-            case .newTab:
+            case .newTab, .command:
                 hint("↩", "Open")
                 hint("⌘↩", "Background tab")
                 Spacer()
                 Text("Searching with \(store.settings.searchEngine.name)")
                     .foregroundStyle(.secondary)
             case .editAddress:
-                hint("⇧⌘C", PageCommand.copyURL.title)
+                if let key = store.settings.keybindings.symbols(for: .copyLink) { hint(key, PageCommand.copyURL.title) }
                 hint("esc", "Cancel")
                 Spacer()
             }
@@ -495,9 +508,13 @@ struct CommandBar: View {
         case .tab(let tab) where tab.id != store.state.activeTabID:
             Text("Switch to Tab").foregroundStyle(.secondary)
         case .pasteAndGo:
-            Text("⇧⌘V").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            if let key = store.settings.keybindings.symbols(for: .pasteAndGo) {
+                Text(key).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            }
         case .command(.copyURL):
-            Text("⇧⌘C").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            if let key = store.settings.keybindings.symbols(for: .copyLink) {
+                Text(key).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+            }
         case .folder(let folder, let tabs):
             HStack(spacing: 6) {
                 Text(tabs.count == 1 ? "1 tab" : "\(tabs.count) tabs")
@@ -544,11 +561,19 @@ struct CommandBar: View {
         return trimmed.isEmpty || typed == initialText ? nil : trimmed
     }
 
-    /// ⌘L before anything's typed has no row chosen, so ↩ goes to the address in the field.
-    private var firstSelection: Int { mode == .editAddress && query == nil ? -1 : 0 }
+    /// A tab's address before anything's typed has no row chosen, so ↩ goes to the address in the field.
+    private var firstSelection: Int { editsAddress && query == nil ? -1 : 0 }
+
+    private func hoverSelect(_ index: Int) {
+        let pointer = NSEvent.mouseLocation
+        guard pointer != pointerWhenChosen else { return }
+        pointerWhenChosen = pointer
+        selectedIndex = index
+    }
 
     private func start() {
-        if mode == .editAddress {
+        pointerWhenChosen = NSEvent.mouseLocation
+        if editsAddress {
             text = store.activeTab?.url?.absoluteString ?? ""
             initialText = text
         }

@@ -51,11 +51,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// What the live folders hold on this Mac, refreshed while the app is active and one is on screen.
     private(set) lazy var liveFolders = makeLiveFolders()
     private var sleepObservers: [any NSObjectProtocol] = []
+    private var commandBarKeyMonitor: Any?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         DevBridge.startIfAsked(app: self)
         #endif
+        commandBarKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let taken = MainActor.assumeIsolated { self?.takeCommandBarKey(event) == true }
+            return taken ? nil : event
+        }
         // CloudKit's silent pushes, for sync: no prompt, nothing shown.
         if store.canSync { NSApp.registerForRemoteNotifications() }
         // Waking counts as becoming active (when the app is in front); going to sleep as going away.
@@ -68,6 +73,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { self?.liveFolders.appDidResignActive() }
             },
         ]
+    }
+
+    /// Open Command Bar's key (⌘L, or whatever it's bound to), taken here before the menu item would:
+    /// WebKit offers a page a ⌘ key first, and pages keep keys for their own palettes (⇧⌘P in vscode.dev,
+    /// github.dev, Colab), where Arc's bar won. Its other shortcuts leave the page first go. Not while a
+    /// modal is up, when the menu item wouldn't act either, nor while Settings records a key. A held key
+    /// does it once: each repeat would put the bar away and back.
+    private func takeCommandBarKey(_ event: NSEvent) -> Bool {
+        // Typing passes straight through: a shortcut has ⌘ or ⌃.
+        guard !event.modifierFlags.isDisjoint(with: [.command, .control]), !ShortcutRecording.isActive,
+              let press = KeyCombo(event),
+              store.settings.keybindings.command(for: press) == .openCommandBar else { return false }
+        if event.isARepeat { return true }
+        guard NSApp.modalWindow == nil, NSApp.windows.allSatisfy({ $0.attachedSheet == nil }) else { return false }
+        commands.toggleEditingAddress(in: store)
+        return true
     }
 
     /// The store isn't told when the app goes inactive: a Mac app keeps running behind others, and
@@ -181,6 +202,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class WindowCommands {
     /// The command bar is up editing this tab's address.
     var isEditingAddress = false
+    /// Which: Arc's whole command bar over the page (Open Command Bar), or the drop-down from the sidebar's address.
+    var addressBarMode: CommandBar.Mode = .editAddress
     var isFinding = false
     /// Find Next and Previous (`backwards`), or nil to put the cursor back in the find field.
     var findRequest = FindRequest(backwards: nil)
@@ -213,12 +236,19 @@ final class WindowCommands {
                 set: { if $0 == nil, let shown = self.spaceEditor, matches(shown) { self.spaceEditor = nil } })
     }
 
+    /// Open Command Bar: the bar on this tab's address, or away again if it's already up on it. Over the
+    /// sidebar's drop-down, the whole bar in its place.
+    func toggleEditingAddress(in store: BrowserStore) {
+        if isEditingAddress, addressBarMode == .command { isEditingAddress = false } else { editAddress(in: store, as: .command) }
+    }
+
     /// With no tab there's no address to edit: a new tab's instead.
-    func editAddress(in store: BrowserStore) {
+    func editAddress(in store: BrowserStore, as mode: CommandBar.Mode = .editAddress) {
         if store.activeTab == nil {
             store.newTab()
         } else {
             store.cancelComposing()
+            addressBarMode = mode
             isEditingAddress = true
         }
     }
@@ -265,51 +295,52 @@ struct BrowserCommands: Commands {
             Button("New Tab") {
                 if store.isComposingNewTab { store.cancelComposing() } else { store.newTab() }
             }
-            .keyboardShortcut("t")
+            .keyboardShortcut(keys.shortcut(.newTab))
             Button("Reopen Closed Tab") { store.reopenClosedTab() }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
+                .keyboardShortcut(keys.shortcut(.reopenClosedTab))
                 .disabled(!store.canReopenClosedTab)
             Button("Duplicate Tab") {
                 if let id = store.state.activeTabID { store.duplicate(id) }
             }
+            .keyboardShortcut(keys.shortcut(.duplicateTab))
             .disabled(!(store.state.activeTabID.map(store.canDuplicate) ?? false))
-            Button("Open Location") {
-                if commands.isEditingAddress { commands.isEditingAddress = false } else { commands.editAddress(in: store) }
-            }
-            .keyboardShortcut("l")
+            // Shows the key; `AppDelegate.takeCommandBarKey` takes it, before a page can.
+            Button("Open Command Bar") { commands.toggleEditingAddress(in: store) }
+                .keyboardShortcut(keys.shortcut(.openCommandBar))
         }
         CommandGroup(after: .pasteboard) {
             Button(PageCommand.copyURL.title) {
                 store.copyActivePageLink()
                 commands.isEditingAddress = false
             }
-            .keyboardShortcut("c", modifiers: [.command, .shift])
+            .keyboardShortcut(keys.shortcut(.copyLink))
             .disabled(store.activeTab?.url == nil)
             Button(PageCommand.copyRawURL.title) {
                 store.copyActivePageLink(raw: true)
                 commands.isEditingAddress = false
             }
+            .keyboardShortcut(keys.shortcut(.copyRawURL))
             .disabled(store.activeTab?.url == nil)
             Button("Paste and Go") {
                 guard let pasted = NSPasteboard.general.string(forType: .string) else { return }
                 store.submit(pasted)
                 commands.isEditingAddress = false
             }
-            .keyboardShortcut("v", modifiers: [.command, .shift])
+            .keyboardShortcut(keys.shortcut(.pasteAndGo))
         }
         CommandGroup(replacing: .textEditing) {
             Button("Find…") {
                 if commands.isFinding { commands.findRequest = .init(backwards: nil) } else { commands.isFinding = true }
             }
-            .keyboardShortcut("f")
+            .keyboardShortcut(keys.shortcut(.find))
             Button("Find Next") { find(backwards: false) }
-                .keyboardShortcut("g")
+                .keyboardShortcut(keys.shortcut(.findNext))
             Button("Find Previous") { find(backwards: true) }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .keyboardShortcut(keys.shortcut(.findPrevious))
         }
         CommandGroup(before: .sidebar) {
             Button(commands.showsSidebar ? "Hide Sidebar" : "Show Sidebar") { commands.showsSidebar.toggle() }
-                .keyboardShortcut("s")
+                .keyboardShortcut(keys.shortcut(.toggleSidebar))
         }
         CommandGroup(replacing: .saveItem) {
             Button("Close Tab") {
@@ -319,41 +350,45 @@ struct BrowserCommands: Commands {
                     store.close(id)
                 }
             }
-            .keyboardShortcut("w")
+            .keyboardShortcut(keys.shortcut(.closeTab))
             Button("Close Window") { NSApp.keyWindow?.performClose(nil) }
-                .keyboardShortcut("w", modifiers: [.command, .shift])
+                .keyboardShortcut(keys.shortcut(.closeWindow))
         }
         CommandMenu("Page") {
             Button("Back") { shownSession?.goBack() }
-                .keyboardShortcut("[")
+                .keyboardShortcut(keys.shortcut(.back))
             Button("Forward") { shownSession?.goForward() }
-                .keyboardShortcut("]")
+                .keyboardShortcut(keys.shortcut(.forward))
             Button("Reload") { shownSession?.reload() }
-                .keyboardShortcut("r")
+                .keyboardShortcut(keys.shortcut(.reload))
             Button("Reload Ignoring Cache") { shownSession?.reload(fromOrigin: true) }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .keyboardShortcut(keys.shortcut(.reloadIgnoringCache))
             Divider()
             let tab = store.activeTab
             Button(tab?.isPinned == true ? "Unpin Tab" : "Pin Tab") {
                 guard let tab else { return }
                 if tab.isPinned { store.unpin(tab.id) } else { store.pin(tab.id, place: .list) }
             }
-            .keyboardShortcut("d")
+            .keyboardShortcut(keys.shortcut(.pinTab))
             .disabled(store.isComposingNewTab || (tab.map { !$0.isPinned && !store.canPin($0.id) } ?? true))
         }
         CommandMenu("Spaces") {
             ForEach(Array(store.state.shownSpaces.enumerated()), id: \.element.id) { index, space in
                 Toggle(space.name, isOn: Binding(get: { space.id == store.state.activeSpaceID },
                                                  set: { _ in store.switchToSpace(space.id) }))
-                    .keyboardShortcut(index < 9 ? KeyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .control) : nil)
+                    .keyboardShortcut(keys.spaceShortcut(at: index))
             }
             Divider()
             Button("New Space…") { commands.showSpaceEditor(.new) }
-                .keyboardShortcut("n", modifiers: [.control, .shift])
+                .keyboardShortcut(keys.shortcut(.newSpace))
             Button("Edit Space…") { commands.showSpaceEditor(.edit(store.state.activeSpaceID)) }
+                .keyboardShortcut(keys.shortcut(.editSpace))
                 .disabled(store.state.activeSpace.isIncognito)
         }
     }
+
+    /// Each item's key: its default, or what it's bound to in Settings › Shortcuts.
+    private var keys: Keybindings { store.settings.keybindings }
 
     /// The page stays on screen under ⌘T's bar, so these act on it then too.
     private var shownSession: TabSession? { store.activeSession }

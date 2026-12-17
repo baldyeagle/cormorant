@@ -14,6 +14,7 @@ public final class AppSettings {
         static let incognitoIcon = "incognitoIcon"
         static let syncsWithICloud = "syncsWithICloud"
         static let deviceSettings = "deviceSettings"
+        static let keybindings = "keybindings"
     }
 
     public static let customEngineID = "custom"
@@ -57,6 +58,11 @@ public final class AppSettings {
         didSet { AppGroupStorage.save(deviceSettings, key: Key.deviceSettings, to: defaults) }
     }
 
+    /// Keyboard shortcuts the user changed from the defaults (Settings › Shortcuts), on this device only.
+    public var keybindings: Keybindings {
+        didSet { AppGroupStorage.save(keybindings, key: Key.keybindings, to: defaults) }
+    }
+
     @ObservationIgnored private let defaults: UserDefaults
 
     public init(defaults: UserDefaults = AppGroupStorage.defaults) {
@@ -68,5 +74,6 @@ public final class AppSettings {
         incognitoIcon = AppGroupStorage.load(IncognitoIcon.self, key: Key.incognitoIcon, from: defaults) ?? .default
         syncsWithICloud = AppGroupStorage.load(Bool.self, key: Key.syncsWithICloud, from: defaults) ?? false
         deviceSettings = AppGroupStorage.load(SettingValues.self, key: Key.deviceSettings, from: defaults) ?? [:]
+        keybindings = AppGroupStorage.load(Keybindings.self, key: Key.keybindings, from: defaults) ?? Keybindings()
     }
 }

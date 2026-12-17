@@ -294,8 +294,10 @@ private struct NewTabRow: View {
                 .frame(width: row.favicon)
             Text("New Tab")
             Spacer()
-            Text("⌘T")
-                .font(.system(size: 11.5))
+            if let key = store.settings.keybindings.symbols(for: .newTab) {
+                Text(key)
+                    .font(.system(size: 11.5))
+            }
         }
         .foregroundStyle(isComposing ? .primary : .secondary)
         .rowStyle(isActive: isComposing, hovering: hovering)

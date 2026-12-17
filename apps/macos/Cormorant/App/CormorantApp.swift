@@ -254,6 +254,10 @@ struct BrowserCommands: Commands {
             Button("Reopen Closed Tab") { store.reopenClosedTab() }
                 .keyboardShortcut("t", modifiers: [.command, .shift])
                 .disabled(!store.canReopenClosedTab)
+            Button("Duplicate Tab") {
+                if let id = store.state.activeTabID { store.duplicate(id) }
+            }
+            .disabled(!(store.state.activeTabID.map(store.canDuplicate) ?? false))
             Button("Open Location") {
                 if commands.isEditingAddress { commands.isEditingAddress = false } else { commands.editAddress(in: store) }
             }

@@ -402,6 +402,9 @@ struct TabMenu: View {
             }
         }
         Divider()
+        if store.canDuplicate(tab.id) {
+            Button("Duplicate Tab") { store.duplicate(tab.id) }
+        }
         Button("Close Tab") { store.close(tab.id) }
     }
 }

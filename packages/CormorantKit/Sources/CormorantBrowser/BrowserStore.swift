@@ -563,6 +563,39 @@ public final class BrowserStore {
         stateDidChange()
     }
 
+    /// Whether `duplicate(_:)` can copy the tab: it's on a web page, and not in an archived Space.
+    public func canDuplicate(_ tabID: UUID) -> Bool {
+        guard isLoaded, let tab = state.tab(tabID), tab.url.map(Self.isWeb) == true else { return false }
+        return tab.isIncognito || state.space(tab.spaceID)?.isArchived == false
+    }
+
+    /// Opens a copy of the tab right under it (`BrowserState.duplicateTab`), switched to, with its
+    /// back/forward history, zoom and desktop/mobile choice. Returns the copy's ID, or nil if none
+    /// was opened.
+    @discardableResult
+    public func duplicate(_ tabID: UUID) -> UUID? {
+        guard canDuplicate(tabID) else { return nil }
+        lastOpenedFrom = nil
+        isComposingNewTab = false
+        composesIncognito = false
+        isSearchingTabs = false
+        stampActiveTab()
+        guard let copy = state.duplicateTab(tabID) else { return nil }
+        // The tab's history as `keepHistory(ofClosing:)` takes it, or as it was kept with no web view.
+        if let session = sessions[tabID] {
+            let history = session.isRestoringHistory ? session.pendingHistory
+                : session.webView.backForwardList.currentItem != nil ? session.webView.interactionState : nil
+            if let history { interactionStates[copy.id] = history }
+            pendingViewSettings[copy.id] = session.viewSettings
+        } else {
+            if let history = interactionStates[tabID] { interactionStates[copy.id] = history }
+            if let settings = pendingViewSettings[tabID] { pendingViewSettings[copy.id] = settings }
+        }
+        if interactionStates[copy.id] != nil { navigatedTabIDs.insert(copy.id) }
+        stateDidChange()
+        return copy.id
+    }
+
     /// The tab's web view, if it has one now. Never builds one.
     func existingSession(for tabID: UUID) -> TabSession? { sessions[tabID] }
 

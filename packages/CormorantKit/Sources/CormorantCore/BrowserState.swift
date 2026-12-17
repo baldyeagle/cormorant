@@ -388,6 +388,24 @@ extension BrowserState {
         return tab
     }
 
+    /// A new tab on the tab's page, in its Space, listed right under it and in its folder; a pin's copy
+    /// is an ordinary tab, listed first. Never a pane of a split or a live folder's row. Active if the
+    /// tab's Space is. Nil for an unknown tab, one with no page, or one in an archived Space.
+    @discardableResult
+    public mutating func duplicateTab(_ tabID: UUID, now: Date = .now) -> Tab? {
+        guard let source = tab(tabID), let url = source.url,
+              source.isIncognito || space(source.spaceID)?.isArchived == false else { return nil }
+        var copy = openTab(url: url, title: source.title, inSpace: source.spaceID,
+                           under: source.isPinned ? nil : tabID, now: now)
+        // A pinned folder holds pins only, so only an unpinned tab's folder takes the copy.
+        if !source.isPinned, let folderID = source.folderID, folder(folderID) != nil,
+           let index = tabs.firstIndex(where: { $0.id == copy.id }) {
+            tabs[index].folderID = folderID
+            copy = tabs[index]
+        }
+        return copy
+    }
+
     /// Just before `openerID` in `tabs`, so it's listed right under it, if that's a listed tab of its
     /// Space; otherwise last, listed first. Under a split's tab it goes under the whole split, which
     /// keeps the split's tabs together.

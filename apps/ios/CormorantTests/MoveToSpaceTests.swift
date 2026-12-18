@@ -103,6 +103,69 @@ extension AppTests {
             withExtendedLifetime(server) {}
         }
 
+        /// Undo after a move to a Space on another profile: the page reloads on Work's profile, then
+        /// back on Home's, in Home, on screen.
+        @Test func undoAMoveToAnotherProfileReloadsOnHomes() async throws {
+            let server = try FixtureServer(html: Self.page)
+            let browser = try await TestBrowser(state: seededSpaces(server.url))
+            defer { browser.close() }
+            try await browser.open(server.url.appending(path: "a"))
+            let a = try #require(browser.store.activeTab?.id)
+            let work = try browser.spaceID(named: "Work")
+            let vialumi = browser.store.state.profile(forSpace: work).id
+
+            browser.store.moveTab(a, toSpace: work)
+            // Kept up while the page reloads on Work's profile, as VoiceOver on it would.
+            browser.store.holdToast(true)
+            try await browser.waitForPage("/a")
+            #expect(browser.store.activeSession?.profileID == vialumi, "the moved page isn't on Work's profile")
+
+            try browser.tapToast("Undo")
+            #expect(browser.store.state.activeSpace.name == "Home", "Undo didn't go back to Home")
+            #expect(browser.store.activeTab?.id == a, "Undo didn't keep the page on screen")
+            try await browser.waitForPage("/a")
+            #expect(browser.store.activeSession?.profileID == Profile.defaultID, "the page stayed on Work's profile")
+            #expect(browser.store.state.tab(a)?.spaceID == Space.defaultID)
+            withExtendedLifetime(server) {}
+        }
+
+        /// A tab that isn't the one on screen (a switcher card's menu), moved to a Space with no tabs:
+        /// the same as a move to any other. The toast says so, Trip is the Space in front with the tab
+        /// its only one, and Undo and Back to Home do what they do after any move.
+        @Test func moveABackgroundTabToAnEmptySpace() async throws {
+            let server = try FixtureServer(html: Self.page)
+            let browser = try await TestBrowser(state: seededSpaces(server.url))
+            defer { browser.close() }
+            try await browser.open(server.url.appending(path: "a"))
+            let a = try #require(browser.store.activeTab?.id)
+            try await browser.open(server.url.appending(path: "b"), inNewTab: true)
+            let b = try #require(browser.store.activeTab?.id)
+            let trip = try browser.spaceID(named: "Trip")
+            #expect(browser.store.state.tabCount(inSpace: trip) == 0)
+
+            browser.store.moveTab(a, toSpace: trip)
+            var toast = try #require(browser.store.toast, "no toast after the move to an empty Space")
+            #expect(toast.spokenText == "Moved to Trip")
+            #expect(toast.allActions.map(\.title) == ["Back to Home", "Undo"])
+            #expect(browser.store.state.activeSpace.name == "Trip", "the move didn't go to Trip")
+            #expect(browser.store.activeTab?.id == a, "the moved tab isn't the one on screen")
+            #expect(browser.store.tabs.map(\.id) == [a], "Trip doesn't have just the moved tab")
+
+            try browser.tapToast("Undo")
+            #expect(browser.store.state.activeSpace.name == "Home", "Undo didn't go back to Home")
+            #expect(browser.store.state.tab(a)?.spaceID == Space.defaultID, "Undo left the tab in Trip")
+            #expect(browser.store.activeTab?.id == b, "Undo didn't leave Home on the tab it showed")
+            #expect(browser.store.state.tabCount(inSpace: trip) == 0)
+
+            browser.store.moveTab(a, toSpace: trip)
+            toast = try #require(browser.store.toast, "no toast after the second move")
+            try browser.tapToast("Back to Home")
+            #expect(browser.store.state.activeSpace.name == "Home", "Back to Home didn't go to Home")
+            #expect(browser.store.activeTab?.id == b)
+            #expect(browser.store.state.tab(a)?.spaceID == trip, "Back to Home took the tab with it")
+            withExtendedLifetime(server) {}
+        }
+
         /// The link menu's Open in Space opens the link in a background tab there: no switch, a toast with
         /// Show, which goes to it.
         @Test func openInSpaceFromTheLinkMenuDoesNotSwitch() async throws {

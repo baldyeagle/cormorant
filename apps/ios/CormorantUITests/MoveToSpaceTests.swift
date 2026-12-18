@@ -23,8 +23,11 @@ final class MoveToSpaceTests: UITestCase {
         \(selectionReport)
         """
 
-    /// From the card's menu: the switcher goes with the card to Work, the toast's Undo brings both back
-    /// to Home, and its Back to Home leaves the card where it went.
+    /// From the card's menu: the switcher goes with the card to Projects, the toast's Undo brings both
+    /// back to Home, and its Back to Home leaves the card where it went. Both moves stay
+    /// on Home's profile: a move to Work reloads the page on another profile, and while its new web
+    /// process starts, the app can't answer XCTest's queries for half a minute at a time on CI. That
+    /// move is CormorantTests' MoveToSpaceTests.
     func testMoveFromCardMenuThenUndoAndBack() throws {
         let server = try FixtureServer(html: Self.page)
         let app = launchWithSpaces(server)
@@ -33,22 +36,22 @@ final class MoveToSpaceTests: UITestCase {
 
         openSwitcher(in: app)
         openCardMenu(on: "Tab /a", in: app)
-        let work = submenuItem("Work", in: app)
+        let work = submenuItem("Work", in: app), projects = submenuItem("Projects", in: app)
         XCTAssertTrue(work.appears(within: Ceiling.ui), "no Work in Move to Space")
         // The tab's own Space is listed, but can't be chosen; Work's profile isn't Home's.
         XCTAssertTrue(describe(submenuItem("Home", in: app)).contains("Here now"), describe(submenuItem("Home", in: app)))
         XCTAssertFalse(submenuItem("Home", in: app).isEnabled, "the tab's own Space can be chosen")
         XCTAssertTrue(describe(work).contains("Vialumi profile · Reloads"), describe(work))
-        XCTAssertFalse(describe(submenuItem("Projects", in: app)).contains("Reloads"), describe(submenuItem("Projects", in: app)))
+        XCTAssertFalse(describe(projects).contains("Reloads"), describe(projects))
         XCTAssertFalse(app.buttons["New Space"].exists, "New Space is in the move menu")
-        chooseInMenu(work, in: app)
+        chooseInMenu(projects, in: app)
 
         let toast = self.toast(in: app)
         let title = app.buttons["SpaceTitleMenu"]
         XCTAssertTrue(toast.appears(within: Ceiling.ui), "no toast after the move")
-        XCTAssertTrue(app.staticTexts["Moved to Work"].exists, "the toast doesn't say where the tab went")
-        XCTAssertTrue(waitUntil(Ceiling.ui) { title.label == "Space, Work" }, "the switcher didn't go to Work")
-        XCTAssertTrue(card("Tab /a", in: app).appears(within: Ceiling.ui), "the moved card isn't in Work")
+        XCTAssertTrue(app.staticTexts["Moved to Projects"].exists, "the toast doesn't say where the tab went")
+        XCTAssertTrue(waitUntil(Ceiling.ui) { title.label == "Space, Projects" }, "the switcher didn't go to Projects")
+        XCTAssertTrue(card("Tab /a", in: app).appears(within: Ceiling.ui), "the moved card isn't in Projects")
         XCTAssertFalse(toast.buttons["Show"].exists, "the toast still offers Show")
 
         // Undo: back in Home, the card with it.
@@ -154,8 +157,8 @@ final class MoveToSpaceTests: UITestCase {
     /// Taps an item of a menu that's up, once it has stopped moving, and waits for the menu to go.
     private func chooseInMenu(_ item: XCUIElement, in app: XCUIApplication) {
         XCTAssertTrue(item.appears(within: Ceiling.ui), "no \(item.description)")
-        XCTAssertTrue(waitUntil(Ceiling.ui) { item.isHittable }, "\(item.description) isn't hittable")
-        item.tapWhenSettled()
+        XCTAssertTrue(waitUntil(Ceiling.ui) { item.isOnScreen(in: app) }, "\(item.description) isn't on screen")
+        item.settledCenter(in: app).tapWhenSettled()
         XCTAssertTrue(item.disappears(within: Ceiling.ui), "the menu didn't close")
     }
 

@@ -1437,9 +1437,12 @@ public final class BrowserStore {
         for tabID in Set(stagedLoads.keys).union(backgroundQueue) where !live.contains(tabID) {
             cancelBackgroundLoad(tabID, unstaging: true)
         }
-        // Whatever state a closed tab's web view was in, it doesn't stay on the stage.
+        // Whatever state a closed tab's web view was in, it doesn't stay on the stage, and its page
+        // stops now (loading, playing), as an evicted one's does: anything still holding the web view
+        // would otherwise keep its audio playing with no tab left to find and stop it.
         for (tabID, session) in sessions where !live.contains(tabID) {
             platform.unstage(session.webView)
+            session.detach()
         }
         sessions = sessions.filter { live.contains($0.key) }
         paneSessions.removeAll { !live.contains($0.tabID) }

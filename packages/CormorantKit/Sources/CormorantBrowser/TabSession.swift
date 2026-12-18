@@ -480,7 +480,8 @@ public final class TabSession {
 
     /// The browser has let go of this session (`BrowserStore.releaseWebView`): its page stops loading
     /// and playing, and reports nothing more to the tab, in case a view holds it a while longer.
-    /// `onRelease` stays, to say when it's finally gone.
+    /// `onRelease` stays, to say when it's finally gone, and `onDownload`, so a download it started
+    /// just before (Download Linked File answers later) is still tracked.
     func detach() {
         webView.stopLoading()
         webView.setAllMediaPlaybackSuspended(true)
@@ -494,6 +495,7 @@ public final class TabSession {
         canOpenLinkInSplit = nil
         spacesToOpenLinksIn = nil
         onOpenInSpace = nil
+        onOpenInIncognito = nil
         onClose = nil
         onDropForDownload = nil
         onProcessTerminated = nil

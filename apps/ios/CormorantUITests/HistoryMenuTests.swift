@@ -106,7 +106,7 @@ final class HistoryMenuTests: UITestCase {
                           "a long press on \(button.label) was taken as a tap", file: file, line: line)
             button.settledFrame()
             button.press(forDuration: 1)
-            if target.appears(within: Ceiling.ui), waitUntil(Ceiling.ui, "Waiting for the menu to settle", { target.isHittable }) {
+            if target.appears(within: Ceiling.ui), waitUntil(Ceiling.ui, "Waiting for the menu to settle", { target.isOnScreen(in: app) }) {
                 opened = true
                 break
             }
@@ -114,8 +114,7 @@ final class HistoryMenuTests: UITestCase {
         XCTAssertTrue(opened, "the \(button.label) menu didn't open", file: file, line: line)
         for title in offering { XCTAssertTrue(choice(title).exists, "the menu doesn't offer \(title)", file: file, line: line) }
         for title in notOffering { XCTAssertFalse(choice(title).exists, "the menu offers \(title)", file: file, line: line) }
-        target.settledFrame()
-        target.press(forDuration: 0.3, thenDragTo: target)
+        target.pressAndLift(in: app)
         XCTAssertTrue(target.disappears(within: Ceiling.ui), "menu didn't close", file: file, line: line)
     }
 

@@ -6,7 +6,6 @@
 # Quarantine a test that fails CI now and then (scripts/flake-report.py finds them) instead of
 # retrying it: nothing in CI is retried. A quarantined test still runs in the nightly stress run and
 # in runs started by hand, so a fix shows. CI fails once an entry is 14 days old; by then
-# fix the test, move what it checks to a lower-level test, or delete it. Every entry must name a test
-# that exists, and dates are YYYY-MM-DD.
-2026-12-10 CormorantUITests/PinnedTabsTests/testPinFromCaretSheetThenUnpinFromTheSwitcher  failed in 3 CI runs in 14 days (main, two branches): the switcher's pinned tile isn't found after pinning; passes locally
-2026-12-14 CormorantUITests/MoveToSpaceTests/testMoveFromCardMenuThenUndoAndBack  failed in 2 CI runs in 14 days (two branches): the UI query for the "Moved to Work" toast timed out; unrelated changes
+# fix the test, move what it checks to a lower-level test, or delete it; a test quarantined a
+# second time is moved or deleted, not fixed again. Every entry must name a test that exists, and
+# dates are YYYY-MM-DD.

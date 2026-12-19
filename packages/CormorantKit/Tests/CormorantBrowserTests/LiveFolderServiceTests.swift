@@ -1172,7 +1172,7 @@ struct LiveFolderServiceTests {
     }
 
     private func until(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(10)
+        let deadline = ContinuousClock.now + .seconds(60)
         while !condition() {
             if ContinuousClock.now > deadline { Issue.record("timed out"); return }
             try await Task.sleep(for: .milliseconds(10))

@@ -37,7 +37,7 @@ final class FolderTests: UITestCase {
         var opened = false
         for _ in 1...3 where !opened {
             center.press(forDuration: 1.2)
-            opened = addToFolder.appears(within: Ceiling.ui) && waitUntil(Ceiling.ui) { addToFolder.isHittable }
+            opened = addToFolder.appears(within: Ceiling.ui) && waitUntil(Ceiling.ui) { addToFolder.isOnScreen(in: app) }
         }
         XCTAssertTrue(opened, "the card's menu didn't open")
         choose(addToFolder)
@@ -81,8 +81,8 @@ final class FolderTests: UITestCase {
     }
 
     private func choose(_ item: XCUIElement) {
-        XCTAssertTrue(waitUntil(Ceiling.ui) { item.isHittable }, "\(item.description) isn't hittable")
-        item.settledFrame()
-        item.press(forDuration: 0.3, thenDragTo: item)
+        let app = XCUIApplication()
+        XCTAssertTrue(waitUntil(Ceiling.ui) { item.isOnScreen(in: app) }, "\(item.description) isn't on screen")
+        item.pressAndLift(in: app)
     }
 }

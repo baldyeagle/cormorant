@@ -367,7 +367,7 @@ final class SpacesTests: UITestCase {
             case .longPress: button.press(forDuration: 1)
             case .tap: button.tapWhenSettled()
             }
-            if item.appears(within: Ceiling.ui), waitUntil(Ceiling.ui, "Waiting for the menu to settle", { item.isHittable }) {
+            if item.appears(within: Ceiling.ui), waitUntil(Ceiling.ui, "Waiting for the menu to settle", { item.isOnScreen(in: XCUIApplication()) }) {
                 item.settledFrame()
                 return true
             }

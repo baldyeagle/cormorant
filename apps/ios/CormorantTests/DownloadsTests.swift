@@ -11,8 +11,8 @@ extension AppTests {
     /// attachment`), `<a download>` and the link menu's Download Linked File land in the browser's
     /// Downloads folder (the run's own here), with a toast, and the page stays where it was. Wallet
     /// passes, calendar files and AR models go to their system viewers instead, or are kept as
-    /// downloads when the viewer can't take them. The toast coming up, the Downloads list and Quick
-    /// Look showing a file stay in CormorantUITests' DownloadsTests.
+    /// downloads when the viewer can't take them. The toast coming up, the Downloads list, Quick Look
+    /// showing a file and a calendar file's list of events stay in CormorantUITests' DownloadsTests.
     @Suite("Downloads")
     @MainActor
     struct DownloadsTests {

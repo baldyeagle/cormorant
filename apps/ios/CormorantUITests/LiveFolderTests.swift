@@ -42,9 +42,8 @@ final class LiveFolderTests: UITestCase {
             .firstMatch
         app.waitsForAnimations = false
         XCTAssertTrue(settings.appears(within: Ceiling.ui), "no Live Folder Settings in the ⋯ menu")
-        XCTAssertTrue(waitUntil(Ceiling.ui) { settings.isHittable }, "Live Folder Settings isn't hittable")
-        settings.settledFrame()
-        settings.press(forDuration: 0.3, thenDragTo: settings)
+        XCTAssertTrue(waitUntil(Ceiling.ui) { settings.isOnScreen(in: app) }, "Live Folder Settings isn't on screen")
+        settings.pressAndLift(in: app)
         app.waitsForAnimations = true
 
         XCTAssertTrue(app.navigationBars["Live Folders"].appears(within: Ceiling.ui), "Settings › Live Folders didn't open")

@@ -26,12 +26,40 @@ extension XCUIElement {
             var frame = self.frame
             while Date.now < deadline {
                 RunLoop.current.run(until: .now + 0.15)
-                let now = self.frame
+                // Gone meanwhile (a menu re-laid out): its last frame, not a failed query.
+                guard let now = try? snapshot().frame else { break }
                 if now == frame { break }
                 frame = now
             }
             return frame
         }
+    }
+
+    /// Whether the element is on screen to be pressed: it exists, with the middle of its frame in the
+    /// app's window. Ask this of a menu item, never `isHittable`: asked while the menu is still springing
+    /// open, before the item has a place, `isHittable` fails the test ("Activation point invalid")
+    /// rather than answering false. An item gone when it's read is false, not a failed query. Being
+    /// on screen isn't taking touches yet: press it with `pressAndLift` or `settledCenter`, which wait.
+    func isOnScreen(in app: XCUIApplication) -> Bool {
+        guard let frame = try? snapshot().frame, !frame.isEmpty else { return false }
+        return app.frame.contains(CGPoint(x: frame.midX, y: frame.midY))
+    }
+
+    /// The middle of the element once the app reports nothing moving (a menu springing open takes no
+    /// touches) and it has stopped moving, as a coordinate. Press or tap that, not the element, for a
+    /// menu item: acting on the element makes XCTest work out its activation point again, which fails
+    /// the test if the menu moved it meanwhile (see `isOnScreen(in:)`).
+    func settledCenter(in app: XCUIApplication) -> XCUICoordinate {
+        app.motionSettles()
+        let frame = settledFrame()
+        return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY))
+    }
+
+    /// Chooses a menu item that's on screen as a finger can on the iOS 27 simulator, where a synthesized
+    /// tap doesn't activate SwiftUI menu items: pressed and lifted where it settled.
+    func pressAndLift(in app: XCUIApplication) {
+        let center = settledCenter(in: app)
+        center.press(forDuration: 0.3, thenDragTo: center)
     }
 
     /// Taps once the app reports nothing moving (`XCUIApplication.motionSettles`) and the element has

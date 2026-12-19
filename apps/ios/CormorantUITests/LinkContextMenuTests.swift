@@ -137,10 +137,10 @@ final class LinkContextMenuTests: UITestCase {
     private func choose(_ title: String, in app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         let item = app.buttons[title]
         XCTAssertTrue(item.appears(within: Ceiling.ui), "no \(title) item", file: file, line: line)
-        XCTAssertTrue(waitUntil(Ceiling.ui) { item.isHittable }, "\(title) isn't hittable", file: file, line: line)
-        // Hittable while the menu is still springing open, when UIKit takes a tap as a dismissal (no
+        XCTAssertTrue(waitUntil(Ceiling.ui) { item.isOnScreen(in: app) }, "\(title) isn't on screen", file: file, line: line)
+        // On screen while the menu is still springing open, when UIKit takes a tap as a dismissal (no
         // action); wait for the item to stop moving.
-        item.tapWhenSettled()
+        item.settledCenter(in: app).tapWhenSettled()
         XCTAssertTrue(item.disappears(within: Ceiling.ui), "menu didn't close after \(title)", file: file, line: line)
         app.waitsForAnimations = true
     }

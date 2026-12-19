@@ -20,11 +20,19 @@ final class ReopenClosedTabTests: UITestCase {
         app.launch()
         XCTAssertTrue(app.webViews.staticTexts["Path /mail"].firstMatch.appears(within: Ceiling.load), "the page didn't load")
 
+        // XCTest attaches a new keyboard for each `typeKey` and types a few milliseconds later, before
+        // the system has a route from that keyboard to the app (backboardd logs the key with "no
+        // destinations" and the app never sees it). A keyboard someone plugged in has been there far
+        // longer. So the keyboard is introduced first, with nothing closed for the shortcut to reopen,
+        // and the press that counts is made again if the tab isn't back.
+        app.typeKey("t", modifierFlags: [.command, .shift])
+
         // Closed from its card's menu in the switcher.
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Tabs, '")).firstMatch.tapWhenSettled()
         let card = app.descendants(matching: .any)
             .matching(NSPredicate(format: "identifier BEGINSWITH 'TabCard' AND label == 'Mail'")).firstMatch
         XCTAssertTrue(card.appears(within: Ceiling.ui), "no card for the tab")
+        app.typeKey("t", modifierFlags: [.command, .shift])
         let frame = card.settledFrame()
         let center = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY))
         let close = app.buttons["Close Tab"]
@@ -37,10 +45,14 @@ final class ReopenClosedTabTests: UITestCase {
         close.tapWhenSettled()
         XCTAssertTrue(card.disappears(within: Ceiling.ui), "the tab didn't close")
 
-        app.typeKey("t", modifierFlags: [.command, .shift])
-        XCTAssertTrue(waitUntil(Ceiling.ui, "Waiting for the tab to come back") {
-            card.exists || app.webViews.staticTexts["Path /mail"].firstMatch.exists
-        }, "⌘⇧T didn't reopen the tab")
+        var reopened = false
+        for _ in 1...3 where !reopened {
+            app.typeKey("t", modifierFlags: [.command, .shift])
+            reopened = waitUntil(Ceiling.ui, "Waiting for the tab to come back") {
+                card.exists || app.webViews.staticTexts["Path /mail"].firstMatch.exists
+            }
+        }
+        XCTAssertTrue(reopened, "⌘⇧T didn't reopen the tab")
         withExtendedLifetime(server) {}
     }
 }

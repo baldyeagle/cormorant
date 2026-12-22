@@ -4,46 +4,29 @@ import CormorantCore
 import CormorantLiveFolders
 import SwiftUI
 
-/// Settings › Live Folders: one group per source (GitHub's, for now), its switch and account, then
-/// its folder's settings. "Settings for" picks the level a setting is changed at (everywhere, this
-/// Mac, a profile, a Space), back to Everywhere each time the page opens. A setting set at that level
-/// has a cyan edge and a Reset to the level below; one that can't be set there is dimmed. The
-/// folder's own rows belong to the folder, which is the same everywhere: they're dimmed at any other
-/// level.
+/// Settings › Live Folders: "Settings for", then one group per source (GitHub's, for now), its
+/// switch and account, then its folder's settings. "Settings for" picks the level a setting is
+/// changed at (everywhere, this Mac, a profile, a Space), back to Everywhere each time the page opens.
+/// A setting set at that level has a cyan edge and a Reset to the level below; one that can't be set
+/// there is dimmed. The folder's own rows belong to the folder, which is the same everywhere: they're
+/// dimmed at any other level.
 struct LiveFoldersSettings: View {
     let store: BrowserStore
     @State private var level: SettingLevel = .everywhere
     @Environment(LiveFolders.self) private var liveFolders
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Under the page's name in the title bar, the mockup's header pop-up.
-            HStack(spacing: 8) {
-                Spacer()
-                Text("Settings for")
-                    .foregroundStyle(.secondary)
-                LevelPicker(store: store, level: $level)
-            }
-            .padding(.horizontal, 20)
-            .padding(.top, 12)
-            form
-        }
-        .onAppear {
-            level = .everywhere
-            guard liveFolders.isSignedIn else { return }
-            Task {
-                // Where the app is installed now: an account or organization added since gets its count.
-                let before = liveFolders.installations
-                await liveFolders.refreshInstallations()
-                if liveFolders.installations != before, let folder = store.state.gitHubLiveFolder {
-                    await liveFolders.refresh(folder.id, force: true)
-                }
-            }
-        }
-    }
-
-    private var form: some View {
         Form {
+            // The page's first row, as every other page starts: a header of its own would start this
+            // page lower than the rest.
+            Section {
+                LevelPicker(store: store, level: $level)
+            } footer: {
+                Text("Picks what you're changing: everywhere, this Mac, a profile or a Space. Reset goes back to the level below.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Section {
                 GitHubSwitchRow(store: store, level: level)
                 AccountRow(store: store)
@@ -59,6 +42,18 @@ struct LiveFoldersSettings: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            level = .everywhere
+            guard liveFolders.isSignedIn else { return }
+            Task {
+                // Where the app is installed now: an account or organization added since gets its count.
+                let before = liveFolders.installations
+                await liveFolders.refreshInstallations()
+                if liveFolders.installations != before, let folder = store.state.gitHubLiveFolder {
+                    await liveFolders.refresh(folder.id, force: true)
+                }
+            }
+        }
     }
 }
 
@@ -84,8 +79,6 @@ private struct LevelPicker: View {
                 .tag(SettingLevel.space(space.id))
             }
         }
-        .labelsHidden()
-        .fixedSize()
     }
 }
 

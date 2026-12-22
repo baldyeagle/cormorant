@@ -194,10 +194,9 @@ public final class BrowserStore {
     /// The app is off screen (not just behind Control Center or the app switcher, where its page
     /// still shows).
     @ObservationIgnored private(set) var isInBackground = false
-    #if DEBUG
-    /// Set by `terminateForTesting()`.
+    /// Set by `terminateForTesting()` (debug builds only); in every build, as the memory-pressure code
+    /// reads it.
     @ObservationIgnored private var isTerminated = false
-    #endif
 
     public init(
         stateStore: (any BrowserStateStore)? = nil,

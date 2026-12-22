@@ -17,6 +17,11 @@ struct ShortcutsSettings: View {
 
     var body: some View {
         Form {
+            // In the page, not the toolbar: a search field there makes the window's toolbar taller,
+            // moving the sidebar down on this page alone.
+            Section {
+                ShortcutSearchField(query: $query)
+            }
             ForEach(KeyCommand.Group.allCases, id: \.self) { group in
                 let commands = group.commands.filter(matches)
                 if !commands.isEmpty {
@@ -40,7 +45,6 @@ struct ShortcutsSettings: View {
             }
         }
         .formStyle(.grouped)
-        .searchable(text: $query, placement: .toolbar, prompt: "Search shortcuts")
         .onDisappear { editor.stop() }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in editor.stop() }
     }
@@ -83,6 +87,33 @@ struct ShortcutsSettings: View {
                     .font(.footnote)
                     .foregroundStyle(isRecording ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
                     .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+/// The page's search, as a row: a magnifying glass, the field, and a clear button once there's text.
+/// Esc clears it.
+private struct ShortcutSearchField: View {
+    @Binding var query: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("Search shortcuts", text: $query, prompt: Text("Search shortcuts"))
+                .textFieldStyle(.plain)
+                .labelsHidden()
+                .accessibilityAddTraits(.isSearchField)
+                .onExitCommand { query = "" }
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Clear Search")
             }
         }
     }

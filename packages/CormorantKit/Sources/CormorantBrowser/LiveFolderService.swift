@@ -152,6 +152,10 @@ public final class LiveFolders {
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var cacheWrite: Task<Void, Never>?
     @ObservationIgnored private var isAppActive = false
+    /// What `appDidBecomeActive` last set off: reading the sign-in again, then refreshing.
+    @ObservationIgnored private(set) var activation: Task<Void, Never>?
+    /// Goes up with each sign-in and sign-out here: a Keychain read begun before one is out of date.
+    @ObservationIgnored private var signInChanges = 0
     /// Live folders on screen now (the Mac's sidebar, the iPhone's open panel), by who shows them.
     @ObservationIgnored private var onScreen: [UUID: Int] = [:]
     /// No refresh before this: GitHub's allowance is (nearly) spent.
@@ -423,6 +427,7 @@ public final class LiveFolders {
                     signIn?.error = .failed("The sign-in couldn't be kept in the Keychain: \(error.localizedDescription)")
                     return
                 }
+                signInChanges += 1
                 signIn = nil
                 login = ""
                 forgetTabChecks()
@@ -448,6 +453,7 @@ public final class LiveFolders {
     public func signOut() {
         cancelSignIn()
         try? tokens.delete(ifStill: nil)
+        signInChanges += 1
         login = nil
         installations = []
         statuses = [:]
@@ -461,12 +467,13 @@ public final class LiveFolders {
     /// Asks GitHub where the app is installed (Settings' accounts and organizations), and who's signed
     /// in when that isn't known yet (a sign-in iCloud Keychain brought, before any folder refreshed).
     public func refreshInstallations() async {
-        guard let token = currentToken() else { return }
+        let changes = signInChanges
+        guard let token = await currentToken(), changes == signInChanges else { return }
         if login?.isEmpty != false, let name = try? await client.login(token: token.accessToken),
-           currentToken() == token {
+           await isStill(token, since: changes) {
             login = name
         }
-        if let owners = try? await client.installations(token: token.accessToken), currentToken() == token {
+        if let owners = try? await client.installations(token: token.accessToken), await isStill(token, since: changes) {
             installations = owners
         }
         saveCache()
@@ -478,16 +485,23 @@ public final class LiveFolders {
     /// lists over a minute old and starts the timer if a folder is on screen.
     public func appDidBecomeActive() {
         isAppActive = true
-        // iCloud Keychain may have brought (or taken) a sign-in since.
-        let hasToken = currentToken() != nil
-        if hasToken, login == nil { login = "" } else if !hasToken, login != nil { login = nil }
-        if !hasToken, !tabChecks.isEmpty || !unanswerable.isEmpty {
-            forgetTabChecks()
-            saveCache()
-        }
-        if hasToken, login == "" || installations.isEmpty { Task { await refreshInstallations() } }
-        Task { await refreshAll(force: false) }
         restartTimer()
+        activation = Task { [weak self] in
+            // iCloud Keychain may have brought (or taken) a sign-in since. Unless one was made or
+            // undone here while it was read: then what was read is out of date, and what's shown isn't.
+            guard let self else { return }
+            let changes = signInChanges
+            let hasToken = await currentToken() != nil
+            if changes == signInChanges {
+                if hasToken, login == nil { login = "" } else if !hasToken, login != nil { login = nil }
+                if !hasToken, !tabChecks.isEmpty || !unanswerable.isEmpty {
+                    forgetTabChecks()
+                    saveCache()
+                }
+                if hasToken, login == "" || installations.isEmpty { Task { await refreshInstallations() } }
+            }
+            await refreshAll(force: false)
+        }
     }
 
     public func appDidResignActive() {
@@ -517,7 +531,7 @@ public final class LiveFolders {
     /// list isn't asked for or doesn't come back keeps its last answer, else the places its pull
     /// requests had (`before`): a missed answer doesn't take the marks away.
     private func withStacks(_ results: GitHubPullRequestResults, before: [GitHubPullRequest],
-                            token: String) async -> GitHubPullRequestResults {
+                            token: GitHubToken, since changes: Int) async -> GitHubPullRequestResults {
         var seen = Set<String>()
         let repositories = results.pullRequests.filter { !$0.isMerged }.map(\.repository).filter { seen.insert($0).inserted }
         let now = now()
@@ -536,7 +550,7 @@ public final class LiveFolders {
         let priority = Task.currentPriority
         let tasks = asking.map { repository in
             (repository, Task.detached(priority: priority) { () -> Result<[Int: GitHubStack], any Error> in
-                do { return .success(try await client.stacks(in: repository, token: token)) } catch { return .failure(error) }
+                do { return .success(try await client.stacks(in: repository, token: token.accessToken)) } catch { return .failure(error) }
             })
         }
         var answers: [(String, Result<[Int: GitHubStack], any Error>)] = []
@@ -546,7 +560,7 @@ public final class LiveFolders {
             for (_, task) in tasks { task.cancel() }
         }
         // Signed out, or in as someone else, meanwhile: these answers were for the old account.
-        guard currentToken()?.accessToken == token else { return results }
+        guard await isStill(token, since: changes) else { return results }
         for (repository, answer) in answers {
             switch answer {
             case .success(let places):
@@ -591,11 +605,19 @@ public final class LiveFolders {
         let now = now()
         if let holdUntil, now < holdUntil { return }
         if !force, let last = status(folderID).lastSuccessAt, now.timeIntervalSince(last) < policy.staleAfter.timeInterval { return }
-        guard let token = currentToken() else {
-            statuses[folderID, default: LiveFolderStatus()].problem = .signedOut
+        refreshing.insert(folderID)
+        let changes = signInChanges
+        guard let token = await currentToken(), changes == signInChanges else {
+            refreshing.remove(folderID)
+            if changes == signInChanges {
+                statuses[folderID, default: LiveFolderStatus()].problem = .signedOut
+            } else {
+                // Signed in or out while the Keychain was read: what was read is out of date, and the
+                // sign-in's own refresh passed this folder by, it being this one's.
+                await refresh(folderID, force: true)
+            }
             return
         }
-        refreshing.insert(folderID)
         let counting: [GitHubSearch.Filter] = [.createdByMe, .reviewRequestedOfMe, .repositories]
             + installations.map { .owner($0) }
         var status = self.status(folderID)
@@ -614,8 +636,8 @@ public final class LiveFolders {
                 answer = try await client.pullRequests(for: filters, alsoCounting: counting, checking: lookups ?? [],
                                                        token: token.accessToken)
             }
-            if let found = answer, currentToken() == token {
-                answer = await withStacks(found, before: status.pullRequests, token: token.accessToken)
+            if let found = answer, await isStill(token, since: changes) {
+                answer = await withStacks(found, before: status.pullRequests, token: token, since: changes)
             }
         } catch let error as GitHubError {
             status.problem = LiveFolderProblem(error)
@@ -627,9 +649,11 @@ public final class LiveFolders {
             refreshing.remove(folderID)
             return
         }
+        // Signed out (or in as someone else) while it ran: nothing of this answer is kept. Still
+        // refreshing until that's known, so no second refresh starts meanwhile.
+        let stillSignedIn = await isStill(token, since: changes)
         refreshing.remove(folderID)
-        // Signed out (or in as someone else) while it ran: nothing of this answer is kept.
-        guard currentToken() == token else { return }
+        guard stillSignedIn else { return }
         // The folder changed while the request ran: the answer was for its old filters.
         guard let current = store.state.liveFolder(folderID), current.source == folder.source else {
             if store.state.liveFolder(folderID) != nil { await refresh(folderID, force: true) }
@@ -841,7 +865,18 @@ public final class LiveFolders {
         }
     }
 
-    private func currentToken() -> GitHubToken? { try? tokens.token() }
+    /// The sign-in as the Keychain has it now (iCloud Keychain may have brought or taken one), read off
+    /// the main thread: a Keychain read waits on another process, which may be slow to answer.
+    private func currentToken() async -> GitHubToken? {
+        await Task.detached { [tokens] in try? tokens.token() }.value
+    }
+
+    /// Whether `token` is still the sign-in, and no sign-in or sign-out was made here since `changes`
+    /// (`signInChanges`): a read the Keychain began before one may answer with what was there before.
+    private func isStill(_ token: GitHubToken, since changes: Int) async -> Bool {
+        let current = await currentToken()
+        return changes == signInChanges && current == token
+    }
 
     // MARK: Cache
 

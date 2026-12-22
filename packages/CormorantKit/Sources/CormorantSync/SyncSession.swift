@@ -19,6 +19,13 @@ public struct SyncSession: Codable, Sendable, Equatable {
 
     public init() {}
 
+    /// The session with no tags: what's written to its own file (the tags go in another).
+    var withoutTags: SyncSession {
+        var copy = self
+        copy.tags = [:]
+        return copy
+    }
+
     static var currentKinds: [String] { SyncRecordID.Kind.allCases.map(\.rawValue).sorted() }
 
     /// Where the next fetch starts: nil (everything) when this build reads kinds the last fetch's

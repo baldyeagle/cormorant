@@ -120,6 +120,11 @@ public final class BrowserStore {
     @ObservationIgnored private var writtenSummary: SpacesSummary?
     @ObservationIgnored private var sessions: [UUID: TabSession] = [:]
     @ObservationIgnored private var recentTabIDs: [UUID] = []
+    /// Tells the store when the system is short of memory (`releaseBackgroundWebViews`).
+    @ObservationIgnored private var memoryPressure: (any DispatchSourceMemoryPressure)?
+    @ObservationIgnored private var memoryRelease: Task<Void, Never>?
+    /// Memory went critical while a release for a warning ran: another follows it, keeping nothing.
+    @ObservationIgnored private var memoryReleaseAgain = false
     /// Back/forward history of tabs with no web view (evicted, or not shown since launch), restored
     /// when they're built.
     @ObservationIgnored private var interactionStates: [UUID: Any] = [:]
@@ -151,7 +156,7 @@ public final class BrowserStore {
     @ObservationIgnored let platform: any BrowserPlatform
     /// Links from other apps waiting for the tabs to load, each with the Space it was sent to, if any.
     @ObservationIgnored private var pendingURLs: [(url: URL, spaceID: UUID?)] = []
-    @ObservationIgnored private var sceneIsActive = true
+    @ObservationIgnored private(set) var sceneIsActive = true
     @ObservationIgnored private var debouncedSave: Task<Void, Never>?
     /// Tail of the save chain. Every save waits for the one before it, so writes land in order.
     @ObservationIgnored private var saveChain: Task<Void, Never>?
@@ -1268,12 +1273,117 @@ public final class BrowserStore {
         recentTabIDs.removeAll { $0 == tabID }
         if inBackground { recentTabIDs.append(tabID) } else { recentTabIDs.insert(tabID, at: 0) }
         while recentTabIDs.count > Self.liveWebViewLimit,
-              let evicted = recentTabIDs.last(where: { id in
-                  id != tabID && id != state.activeTabID && stagedLoads[id] == nil
-                      && !paneSessions.contains { $0.tabID == id } && !panesOnScreen().contains { $0.id == id }
-              }) {
+              let evicted = recentTabIDs.last(where: { $0 != tabID && mayRelease($0) }) {
             releaseWebView(of: evicted)
         }
+    }
+
+    /// Whether the tab's web view may be let go of: not the tab on screen or in a pane, nor one
+    /// loading in the background.
+    private func mayRelease(_ tabID: UUID) -> Bool {
+        tabID != state.activeTabID && stagedLoads[tabID] == nil
+            && !paneSessions.contains { $0.tabID == tabID } && !panesOnScreen().contains { $0.id == tabID }
+    }
+
+    /// What the page is playing, or nil if WebKit doesn't say within ten seconds (a page whose process
+    /// is stuck, or a Mac too short of memory to answer soon): counted as playing.
+    private static func playbackState(of webView: WKWebView) async -> WKMediaPlaybackState? {
+        /// The first answer, WebKit's or the timeout's.
+        final class Answer {
+            var continuation: CheckedContinuation<WKMediaPlaybackState?, Never>?
+            var timeout: Task<Void, Never>?
+            func give(_ state: WKMediaPlaybackState?) {
+                continuation?.resume(returning: state)
+                continuation = nil
+                timeout?.cancel()
+            }
+        }
+        let answer = Answer()
+        return await withCheckedContinuation { continuation in
+            MainActor.assumeIsolated {
+                answer.continuation = continuation
+                answer.timeout = Task {
+                    do { try await Task.sleep(for: .seconds(10)) } catch { return }
+                    answer.give(nil)
+                }
+                webView.requestMediaPlaybackState { answer.give($0) }
+            }
+        }
+    }
+
+    /// Using the camera or microphone (a call), or loading (a form being sent, say).
+    private static func isBusy(_ webView: WKWebView) -> Bool {
+        webView.cameraCaptureState != .none || webView.microphoneCaptureState != .none || webView.isLoading
+    }
+
+    /// From now on, when the system is short of memory, background pages are let go of
+    /// (`releaseBackgroundWebViews`). The apps call it; tests don't, so no page goes from under one.
+    public func releasePagesWhenShortOfMemory() {
+        guard memoryPressure == nil, !isTerminated else { return }
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self, weak source] in
+            let critical = source?.data.contains(.critical) ?? false
+            MainActor.assumeIsolated { self?.releaseBackgroundWebViews(critical: critical) }
+        }
+        source.activate()
+        memoryPressure = source
+    }
+
+    /// The system is short of memory: background web views `mayRelease` lets go of are let go of, as
+    /// eviction does (each page is rebuilt from its history when its tab is shown), except a page
+    /// playing sound or video or using the camera or microphone (a call, music), which would stop.
+    /// WebKit errs towards playing (a page with a media element that never played counts), so some
+    /// pages that could go stay; none that's playing goes. Short (`critical` false), the few last
+    /// looked at stay too (switching back to one is the likeliest thing to come), and so do pages
+    /// with media paused, which would start over; very short, they go.
+    func releaseBackgroundWebViews(critical: Bool) {
+        guard !isTerminated else { return }
+        guard memoryRelease == nil else {
+            if critical { memoryReleaseAgain = true }
+            return
+        }
+        memoryRelease = Task { [weak self] in
+            await self?.releaseIdleBackgroundWebViews(keepingRecent: critical ? 0 : Self.keptWhenShortOfMemory,
+                                                      keepingPaused: !critical)
+            guard let self else { return }
+            memoryRelease = nil
+            if memoryReleaseAgain {
+                memoryReleaseAgain = false
+                releaseBackgroundWebViews(critical: true)
+            }
+        }
+    }
+
+    /// How many of the background tabs last looked at keep their pages when memory is short but not critical.
+    static let keptWhenShortOfMemory = 3
+
+    /// `releaseBackgroundWebViews`' work; returns once it's done. For tests.
+    func releaseIdleBackgroundWebViews(keepingRecent kept: Int, keepingPaused: Bool) async {
+        let candidates = recentTabIDs.filter(mayRelease).dropFirst(kept).compactMap { tabID in
+            sessions[tabID].flatMap { Self.isBusy($0.webView) ? nil : $0 }
+        }
+        guard !candidates.isEmpty else { return }
+        // All asked at once: short of memory, each page may be slow to answer.
+        let questions = candidates.map { session in
+            let webView = session.webView
+            return (session, Task { await Self.playbackState(of: webView) })
+        }
+        var released = 0
+        for (session, question) in questions {
+            let tabID = session.tabID
+            let state = await question.value
+            // Never played; or held back by this app until its tab is shown (opened in the background).
+            // Paused (a podcast, a video), only when memory is critical: rebuilt, it starts over. Suspended
+            // otherwise, the system's doing, it may be meant to carry on.
+            guard let state, state == .none || state == .paused && !keepingPaused
+                || state == .suspended && session.isMediaSuspendedUntilShown else { continue }
+            // Still this tab's page, still not in use, busy, or one of the last looked at, after the wait.
+            guard !isTerminated, sessions[tabID] === session, mayRelease(tabID), !Self.isBusy(session.webView),
+                  !recentTabIDs.filter(mayRelease).prefix(kept).contains(tabID) else { continue }
+            releaseWebView(of: tabID)
+            released += 1
+        }
+        if released > 0 { Logger.app.notice("Short of memory: let go of \(released) background pages") }
     }
 
     /// Lets go of the tab's web view, keeping its history and view settings to rebuild it from.
@@ -1826,6 +1936,8 @@ public final class BrowserStore {
     /// test that relaunches (a new store on the same files) never has the old one writing under it.
     func terminateForTesting() {
         isTerminated = true
+        memoryPressure?.cancel()
+        memoryRelease?.cancel()
         debouncedSave?.cancel()
         debouncedSave = nil
         profileErasure?.cancel()

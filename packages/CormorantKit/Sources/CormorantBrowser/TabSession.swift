@@ -111,7 +111,7 @@ public final class TabSession {
     /// On screen as a pane of the split in front without being its focused one (`BrowserStore.paneSessions`).
     @ObservationIgnored private(set) var isShownAsPane = false
     /// Media is held while the tab loads unseen in the background; released when it's first shown.
-    @ObservationIgnored private var isMediaSuspendedUntilShown = false
+    @ObservationIgnored private(set) var isMediaSuspendedUntilShown = false
 
     @ObservationIgnored public let blocking: BlockingService
     @ObservationIgnored private let contentController: WKUserContentController

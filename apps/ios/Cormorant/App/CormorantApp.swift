@@ -13,6 +13,11 @@ struct CormorantApp: App {
 
     init() {
         let store = Self.makeStore()
+        #if DEBUG
+        if !Self.isUITesting, !Self.isHostingTests { store.releasePagesWhenShortOfMemory() }
+        #else
+        store.releasePagesWhenShortOfMemory()
+        #endif
         _store = State(initialValue: store)
         _liveFolders = State(initialValue: Self.makeLiveFolders(store: store))
         #if DEBUG

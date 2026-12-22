@@ -337,6 +337,117 @@ private func temporaryFile() -> URL {
         #expect(phone.state.tabs.count == 1)
     }
 
+    /// The session holds every record's cloud tag, megabytes with a big archive: a round that only
+    /// changed records (a page's new title) waits to be written, while one that lost a record is
+    /// written at once, so a crash can't bring the record back from the session.
+    @Test func theSessionIsWrittenAtOnceAndTheCloudsTagsLater() async throws {
+        let file = temporaryFile()
+        let tagsFile = SyncWorker.tagsURL(beside: file)
+        let phone = Device(cloud: cloud, keys: keychain, fileURL: file)
+        phone.engine.start()
+        phone.change { _ = $0.openTab(url: url("a"), title: "First title") }
+        await phone.engine.finish()
+        #expect(try String(contentsOf: file, encoding: .utf8).contains("First title"))
+        let firstTags = try Data(contentsOf: tagsFile)
+
+        phone.change { $0.update(tabID: $0.tabs[0].id, url: url("a"), title: "Second title") }
+        await phone.sync()
+        await phone.engine.worker.finishWritesUnderWay()
+        #expect(try String(contentsOf: file, encoding: .utf8).contains("Second title"))
+        #expect(try Data(contentsOf: tagsFile) == firstTags)
+
+        await phone.engine.finish()
+        #expect(try Data(contentsOf: tagsFile) != firstTags)
+        // The session itself holds no tags: they're the bulk of it.
+        let session = try JSONDecoder().decode(SyncSession.self, from: Data(contentsOf: file))
+        #expect(session.tags.isEmpty)
+    }
+
+    /// Relaunched, the tags are read back (a save isn't refused for want of one); a session from before
+    /// they had their own file gives them up to it.
+    @Test(arguments: [false, true]) func aRelaunchReadsTheTagsBack(fromASessionHoldingThem oldFormat: Bool) async throws {
+        let file = temporaryFile()
+        let tagsFile = SyncWorker.tagsURL(beside: file)
+        let mac = Device(cloud: cloud, keys: keychain, fileURL: file)
+        mac.engine.start()
+        mac.change { _ = $0.openTab(url: url("a"), title: "One") }
+        await mac.sync()
+        await mac.engine.finish()
+        if oldFormat {
+            var session = try JSONDecoder().decode(SyncSession.self, from: Data(contentsOf: file))
+            session.tags = try JSONDecoder().decode([String: Data].self, from: Data(contentsOf: tagsFile))
+            #expect(!session.tags.isEmpty)
+            try JSONEncoder().encode(session).write(to: file)
+            try FileManager.default.removeItem(at: tagsFile)
+        }
+        let relaunched = Device(cloud: cloud, keys: keychain, fileURL: file)
+        relaunched.state = mac.state
+        relaunched.engine.start()
+        await relaunched.sync()
+        let sendsBefore = await cloud.sendCount
+        relaunched.change { $0.update(tabID: $0.tabs[0].id, url: url("a"), title: "Two") }
+        await relaunched.sync()
+        #expect(await cloud.sendCount - sendsBefore == 1)
+        await relaunched.engine.finish()
+        #expect(try JSONDecoder().decode(SyncSession.self, from: Data(contentsOf: file)).tags.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: tagsFile.path()))
+    }
+
+    /// The Mac's tags are behind (it quit without writing them, or crashed): whatever happened meanwhile,
+    /// on either side, still comes out right, at worst a save refused and sent again.
+    @Test func cloudTagsLeftBehindByACrashLoseNothing() async throws {
+        let file = temporaryFile()
+        let mac = Device(cloud: cloud, keys: keychain, fileURL: file), phone = Device(cloud: cloud, keys: keychain)
+        mac.engine.start()
+        phone.engine.start()
+        phone.change { _ = $0.openTab(url: url("kept"), title: "One") }
+        await phone.sync()
+        await mac.sync()
+        await mac.engine.finish()
+
+        // The Mac takes in a new tab and a new title, and sends a title of its own; then crashes,
+        // its state and session written, its tags not.
+        phone.change { state in
+            _ = state.openTab(url: url("closed-later"))
+            state.update(tabID: state.tabs[0].id, url: url("kept"), title: "Two")
+        }
+        await phone.sync()
+        await mac.sync()
+        mac.change { _ = $0.openTab(url: url("mac"), title: "Mac's") }
+        await mac.sync()
+        mac.change { state in
+            let id = state.tabs.first { $0.url == url("mac") }!.id
+            state.update(tabID: id, url: url("mac"), title: "Mac's, renamed")
+        }
+        await mac.sync()
+        await mac.engine.worker.finishWritesUnderWay()
+        let savedState = mac.state
+
+        // Meanwhile the phone closes the tab it sent and renames the other again.
+        await phone.sync()
+        phone.change { state in
+            state.drop(tabID: state.tabs.first { $0.url == url("closed-later") }!.id)
+            state.update(tabID: state.tabs.first { $0.url == url("kept") }!.id, url: url("kept"), title: "Three")
+        }
+        await phone.sync()
+
+        let restarted = Device(cloud: cloud, keys: keychain, fileURL: file)
+        restarted.state = savedState
+        restarted.engine.start()
+        restarted.change { state in
+            let id = state.tabs.first { $0.url == url("mac") }!.id
+            state.update(tabID: id, url: url("mac"), title: "Mac's, again")
+        }
+        await restarted.sync()
+        await restarted.sync()
+        await phone.sync()
+        for device in [restarted, phone] {
+            #expect(Set(device.state.tabs.compactMap(\.url)) == [url("kept"), url("mac")])
+            #expect(device.state.tabs.first { $0.url == url("kept") }?.title == "Three")
+            #expect(device.state.tabs.first { $0.url == url("mac") }?.title == "Mac's, again")
+        }
+    }
+
     @Test func aTabClosedWhileItWasOnItsWayUpStaysClosed() async {
         let (phone, mac) = pair()
         await cloud.holdSends()

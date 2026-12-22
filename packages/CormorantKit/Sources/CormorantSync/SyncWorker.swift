@@ -25,7 +25,9 @@ actor SyncWorker {
     private let stateSaved: (@MainActor () async -> Void)?
 
     private var session = SyncSession()
+    /// The session as last written, its tags apart (`savedTags`).
     private var savedSession: SyncSession?
+    private var savedTags: [String: Data]?
     private var isRunning = false
     /// Goes up whenever the session is replaced (on, off, a reset): a round that was out meanwhile
     /// stops, its work being for a session that's gone.
@@ -37,15 +39,27 @@ actor SyncWorker {
     /// The changes noted while a merge is being made, to note again in the session it leaves.
     private var notedDuringMerge: [(old: BrowserState.Shared, new: BrowserState.Shared)]?
     private var writes: Task<Void, Never>?
+    /// How long the cloud's tags may wait to be written (`save`).
+    private let saveDelay: Duration
+    /// The tags' write waiting out `saveDelay`, and which one it is (a later one replaces it).
+    private var delayedSave: Task<Void, Never>?
+    private var delayedSaveNumber = 0
+    private var tagsURL: URL? { fileURL.map(Self.tagsURL(beside:)) }
+    /// Where the cloud's tags are kept, beside the session's file.
+    static func tagsURL(beside fileURL: URL) -> URL {
+        fileURL.deletingLastPathComponent().appending(path: fileURL.deletingPathExtension().lastPathComponent + "-tags.json")
+    }
     /// Runs between the engine applying a merge and the session taking it: tests make a change there.
     private var afterApplyForTesting: (@Sendable () async -> Void)?
     func setAfterApplyForTesting(_ hook: (@Sendable () async -> Void)?) { afterApplyForTesting = hook }
     private static let log = os.Logger(subsystem: "dev.baldyeagle.cormorant", category: "sync")
 
-    init(cloud: any SyncCloud, keyStore: any SyncKeyStore, fileURL: URL?, stateSaved: (@MainActor () async -> Void)?) {
+    init(cloud: any SyncCloud, keyStore: any SyncKeyStore, fileURL: URL?, saveDelay: Duration = .seconds(30),
+         stateSaved: (@MainActor () async -> Void)?) {
         self.cloud = cloud
         self.keyStore = keyStore
         self.fileURL = fileURL
+        self.saveDelay = saveDelay
         self.stateSaved = stateSaved
     }
 
@@ -56,14 +70,22 @@ actor SyncWorker {
     func start(fresh: Bool) async {
         // Turned off a moment ago: the old session's file goes first, or it would be read back here.
         await finishWrites()
+        savedTags = nil
         if !fresh, let fileURL, let data = try? Data(contentsOf: fileURL) {
             // A session that doesn't read is started over: the first round fetches everything, and
             // nothing is deleted on the strength of a session that isn't there.
             session = (try? JSONDecoder().decode(SyncSession.self, from: data)) ?? SyncSession()
+            // The tags, from their own file; a session written before they had one holds them itself
+            // (and is written without them the next time it changes).
+            if let tagsURL, let data = try? Data(contentsOf: tagsURL),
+               let tags = try? JSONDecoder().decode([String: Data].self, from: data) {
+                session.tags = tags
+                savedTags = tags
+            }
         } else {
             session = SyncSession()
         }
-        savedSession = fresh ? nil : session
+        savedSession = fresh ? nil : session.withoutTags
         activeKey = nil
         isRunning = true
         restoresMissing = true
@@ -74,15 +96,18 @@ actor SyncWorker {
     /// Sync was turned off: the session is forgotten, and its file goes.
     func stop() {
         isRunning = false
+        cancelDelayedSave()
         epoch += 1
         session = SyncSession()
         savedSession = nil
+        savedTags = nil
         activeKey = nil
         restoresMissing = false
         let previous = writes
-        writes = Task.detached { [fileURL] in
+        writes = Task.detached { [fileURL, tagsURL] in
             await previous?.value
             if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
+            if let tagsURL { try? FileManager.default.removeItem(at: tagsURL) }
         }
     }
 
@@ -114,8 +139,17 @@ actor SyncWorker {
         session.ledger.pendingChanges(local: shared).isMinor
     }
 
-    /// Returns once every session write asked for so far is done.
+    /// Returns once the writes already under way are done, leaving one waiting out `saveDelay`. For tests.
+    func finishWritesUnderWay() async {
+        while let current = writes {
+            await current.value
+            if writes == current { break }
+        }
+    }
+
+    /// Returns once every session write asked for so far is done, the tags' waiting out `saveDelay` too.
     func finishWrites() async {
+        if delayedSave != nil { writeTags() }
         while let current = writes {
             await current.value
             if writes == current { break }
@@ -260,16 +294,56 @@ actor SyncWorker {
         return activeKey
     }
 
+    /// Writes what changed. The session (what this device knows of the cloud's records, what it has
+    /// to delete, where fetching got to) at once, as ever: one behind the state, after a crash, could
+    /// restore a record the state removed, or send an old copy over a newer one. The cloud's tags
+    /// within `saveDelay`: they're most of it (each record's CloudKit system fields, megabytes with a
+    /// big archive) and change with every send, but one out of date only gets a save refused, and the
+    /// record merged and sent again. `finishWrites` writes what's waiting.
     private func save() {
-        guard let fileURL, session != savedSession else { return }
-        savedSession = session
+        guard fileURL != nil else { return }
+        let withoutTags = session.withoutTags
+        if withoutTags != savedSession {
+            savedSession = withoutTags
+            write(withoutTags, to: fileURL)
+        }
+        guard session.tags != savedTags, delayedSave == nil else { return }
+        delayedSaveNumber += 1
+        let number = delayedSaveNumber
+        delayedSave = Task { [weak self, saveDelay] in
+            do { try await Task.sleep(for: saveDelay) } catch { return }
+            await self?.delayedSaveIsDue(number)
+        }
+    }
+
+    private func delayedSaveIsDue(_ number: Int) {
+        guard number == delayedSaveNumber, isRunning else { return }
+        writeTags()
+    }
+
+    private func cancelDelayedSave() {
+        delayedSave?.cancel()
+        delayedSave = nil
+        delayedSaveNumber += 1
+    }
+
+    private func writeTags() {
+        cancelDelayedSave()
+        guard session.tags != savedTags else { return }
+        savedTags = session.tags
+        write(session.tags, to: tagsURL)
+    }
+
+    /// Writes `value` after the writes before it, once the state as it is now is on disk.
+    private func write(_ value: some Encodable & Sendable, to url: URL?) {
+        guard let url else { return }
         let previous = writes
-        writes = Task.detached { [session, stateSaved] in
+        writes = Task.detached { [stateSaved] in
             await previous?.value
             await stateSaved?()
             do {
-                try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try JSONEncoder().encode(session).write(to: fileURL, options: .atomic)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try JSONEncoder().encode(value).write(to: url, options: .atomic)
             } catch {
                 Self.log.error("Saving the sync session failed: \(String(describing: error), privacy: .public)")
             }

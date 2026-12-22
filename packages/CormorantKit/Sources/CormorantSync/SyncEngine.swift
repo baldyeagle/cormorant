@@ -39,11 +39,13 @@ public final class SyncEngine {
     /// after a change a round starts, so a burst of changes is one send; `minorDebounce` when the only
     /// changes are tabs' titles and last-viewed times, which pages make by themselves all the time.
     /// `stateSaved` returns once the state, as it is now, is on disk: the session is only written
-    /// after it.
+    /// after it. `saveDelay` is how long the cloud's tags for the records may wait to be written (the
+    /// rest of the session is written at once; `finish` writes what's waiting).
     public init(cloud: any SyncCloud, keyStore: any SyncKeyStore, fileURL: URL?, debounce: Duration = .seconds(2),
-                minorDebounce: Duration = .seconds(60), stateSaved: (@MainActor () async -> Void)? = nil,
+                minorDebounce: Duration = .seconds(60), saveDelay: Duration = .seconds(30),
+                stateSaved: (@MainActor () async -> Void)? = nil,
                 local: @escaping () -> BrowserState.Shared?, apply: @escaping (BrowserState.Shared) -> Void) {
-        worker = SyncWorker(cloud: cloud, keyStore: keyStore, fileURL: fileURL, stateSaved: stateSaved)
+        worker = SyncWorker(cloud: cloud, keyStore: keyStore, fileURL: fileURL, saveDelay: saveDelay, stateSaved: stateSaved)
         self.minorDebounce = minorDebounce
         self.debounce = debounce
         self.local = local

@@ -12,6 +12,7 @@ struct CormorantApp: App {
         Window("Cormorant", id: "browser") {
             BrowserWindow(store: delegate.store, commands: delegate.commands, platform: delegate.platform)
                 .task {
+                    delegate.store.releasePagesWhenShortOfMemory()
                     await delegate.store.launch()
                     await delegate.didLaunch()
                 }

@@ -29,10 +29,11 @@ extension BrowserStore {
         Task { await sync.sync() }
     }
 
-    /// As `syncNow`, returning when the round is done: for a push's completion handler.
+    /// As `syncNow`, returning when the round is done: for a push's completion handler. In the
+    /// background, also once it's all on disk, as the app may be suspended again after.
     public func syncAndWait() async {
         guard let sync, sync.isOn else { return }
-        await sync.sync()
+        if sceneIsActive { await sync.sync() } else { await sync.finish() }
     }
 
     /// `fresh`: the state was started over (Start Fresh), so nothing the last session knew is read

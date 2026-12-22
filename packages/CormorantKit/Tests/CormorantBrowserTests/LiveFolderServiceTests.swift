@@ -1047,6 +1047,7 @@ struct LiveFolderServiceTests {
         // Signed out elsewhere (iCloud Keychain): the dots go; signed in again: it's asked about again.
         try rig.tokens.delete(ifStill: nil)
         rig.folders.appDidBecomeActive()
+        await rig.folders.activation?.value
         rig.folders.appDidResignActive()
         #expect(rig.folders.tabChecks.isEmpty)
         try rig.tokens.save(GitHubToken(accessToken: "ghu_other"))
@@ -1177,5 +1178,105 @@ struct LiveFolderServiceTests {
             if ContinuousClock.now > deadline { Issue.record("timed out"); return }
             try await Task.sleep(for: .milliseconds(10))
         }
+    }
+}
+
+/// A Keychain slow to answer: a read it's told to hold answers with what was there when it began, but
+/// only once released (securityd answering, late, a read asked before a sign-out).
+private final class SlowKeychain: GitHubTokenStore {
+    private let stored = Mutex<GitHubToken?>(GitHubToken(accessToken: "ghu_old"))
+    /// Reads to let through before the one held; nil: none held.
+    private let passing = Mutex<Int?>(nil)
+    /// Whether the held read has begun (or never will), and who waits to know.
+    private let began = Mutex<(Bool?, CheckedContinuation<Bool, Never>?)>((nil, nil))
+    private let released = DispatchSemaphore(value: 0)
+
+    func hold(readAfter skipped: Int) { passing.withLock { $0 = skipped } }
+    /// Returns once the held read has begun: true; or, if `noReadWasHeld` comes first, false.
+    func heldReadBegan() async -> Bool {
+        await withCheckedContinuation { waiter in
+            let answer = began.withLock { began -> Bool? in
+                if began.0 == nil { began.1 = waiter }
+                return began.0
+            }
+            if let answer { waiter.resume(returning: answer) }
+        }
+    }
+    /// What was to read the Keychain is done: a read not held by now never will be.
+    func noReadWasHeld() { settle(false) }
+
+    private func settle(_ held: Bool) {
+        began.withLock { began -> CheckedContinuation<Bool, Never>? in
+            guard began.0 == nil else { return nil }
+            began.0 = held
+            return began.1.take()
+        }?.resume(returning: held)
+    }
+    func release() { released.signal() }
+
+    func token() throws -> GitHubToken? {
+        let value = stored.withLock { $0 }
+        let holds = passing.withLock { passing -> Bool in
+            guard let left = passing else { return false }
+            passing = left == 0 ? nil : left - 1
+            return left == 0
+        }
+        if holds {
+            settle(true)
+            released.wait()
+        }
+        return value
+    }
+    func save(_ token: GitHubToken) throws { stored.withLock { $0 = token } }
+    func delete(ifStill token: GitHubToken?) throws { stored.withLock { if token == nil || $0 == token { $0 = nil } } }
+}
+
+extension LiveFolderServiceTests {
+    private func folders(_ rig: Rig, keychain: SlowKeychain) -> LiveFolders {
+        LiveFolders(store: rig.store, tokens: keychain, transport: rig.github,
+                    cacheURL: rig.directory.appending(path: "slow-keychain.json"), policy: .mac,
+                    now: { .now }, sleep: { _ in })
+    }
+
+    /// Signed out while a refresh's last Keychain read was out, the old sign-in in its answer: nothing
+    /// of the refresh is kept.
+    @Test(.timeLimit(.minutes(1))) func signingOutWhileTheKeychainIsReadKeepsNothingOfARefresh() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        let keychain = SlowKeychain()
+        let folders = folders(rig, keychain: keychain)
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_a")]))
+        // After GitHub answers: still signed in (before the stacks), still signed in (after), then the last.
+        rig.github.whileWaiting { keychain.hold(readAfter: 2) }
+        let refresh = Task {
+            await folders.refresh(folder.id, force: true)
+            keychain.noReadWasHeld()
+        }
+        try #require(await keychain.heldReadBegan(), "the refresh read the Keychain fewer times")
+        folders.signOut()
+        keychain.release()
+        await refresh.value
+        #expect(!folders.isSignedIn)
+        #expect(folders.status(folder.id).pullRequests.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func signingOutWhileTheKeychainIsReadKeepsNoAccount() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let keychain = SlowKeychain()
+        let folders = folders(rig, keychain: keychain)
+        // The one after asking GitHub who's signed in.
+        keychain.hold(readAfter: 1)
+        let refresh = Task {
+            await folders.refreshInstallations()
+            keychain.noReadWasHeld()
+        }
+        try #require(await keychain.heldReadBegan(), "asking for the installations read the Keychain fewer times")
+        folders.signOut()
+        keychain.release()
+        await refresh.value
+        #expect(!folders.isSignedIn)
+        #expect(folders.login == nil)
     }
 }

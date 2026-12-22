@@ -503,6 +503,58 @@ struct BrowserStoreTests {
         #expect(try Data(contentsOf: directory.appending(path: aside[0])) == Data("not a record".utf8))
     }
 
+    /// Short of memory, the store lets go of the background tabs' pages, keeping the one on screen, any
+    /// playing sound, and (unless memory is critical) the last few looked at and any with media paused;
+    /// a tab let go of loads its page again when it's shown.
+    @Test func shortOfMemoryBackgroundPagesAreLetGoExceptOnesPlaying() async throws {
+        // A second of silence, looped: plays without a sound card or anyone hearing it.
+        var silence = Data("RIFF".utf8)
+        for part: Data in [le(36 + 8000), Data("WAVEfmt ".utf8), le(16), le16(1), le16(1), le(8000), le(8000), le16(1), le16(8),
+                           Data("data".utf8), le(8000), Data(repeating: 128, count: 8000)] {
+            silence.append(part)
+        }
+        // No audio element: WebKit calls a page with one that never played "playing".
+        let quietPage = FixtureServer.File(contentType: "text/html", body: Data("<!doctype html><title>Quiet</title><p>Quiet".utf8))
+        let server = try FixtureServer(html: "<!doctype html><title>Page</title><audio id=a loop src=/silence.wav></audio>",
+                                       files: ["/silence.wav": .init(contentType: "audio/wav", body: silence),
+                                               "/quiet": quietPage, "/recent": quietPage])
+        let (store, _, files) = try Self.makeStore()
+        defer { Self.end(store, files: files) }
+        await store.launch()
+        let playing = try await Self.open(server.url.appending(path: "playing"), in: store)
+        // Not waited on: in a test run the play() promise may never settle.
+        _ = try await playing.webView.evaluateJavaScript("document.getElementById('a').play(), true")
+        try await Self.untilAsync("the page to play") { await playing.webView.requestMediaPlaybackState() == .playing }
+        store.newTab()
+        let quiet = try await Self.open(server.url.appending(path: "quiet"), in: store)
+        store.newTab()
+        let recent = try await Self.open(server.url.appending(path: "recent"), in: store)
+        store.newTab()
+        let shown = try await Self.open(server.url.appending(path: "shown"), in: store)
+
+        await store.releaseIdleBackgroundWebViews(keepingRecent: 1, keepingPaused: true)
+        #expect(store.existingSession(for: quiet.tabID) == nil)
+        #expect(store.existingSession(for: recent.tabID) === recent)
+
+        await store.releaseIdleBackgroundWebViews(keepingRecent: 0, keepingPaused: true)
+        #expect(store.existingSession(for: recent.tabID) == nil)
+        #expect(store.existingSession(for: playing.tabID) === playing)
+        #expect(store.existingSession(for: shown.tabID) === shown)
+
+        // Paused, it stays unless memory is critical: rebuilt, it would start over.
+        _ = try await playing.webView.evaluateJavaScript("document.getElementById('a').pause(), true")
+        try await Self.untilAsync("the page to pause") { await playing.webView.requestMediaPlaybackState() == .paused }
+        await store.releaseIdleBackgroundWebViews(keepingRecent: 0, keepingPaused: true)
+        #expect(store.existingSession(for: playing.tabID) === playing)
+        await store.releaseIdleBackgroundWebViews(keepingRecent: 0, keepingPaused: false)
+        #expect(store.existingSession(for: playing.tabID) == nil)
+        store.activate(quiet.tabID)
+        try await Self.until("the quiet tab's page to load again") {
+            store.existingSession(for: quiet.tabID)?.webView.url?.path() == "/quiet"
+        }
+        withExtendedLifetime(server) {}
+    }
+
     /// A page that changes its own address while the app is in the background has its history written
     /// then: no debounced save is coming for it, as one does while the app is active.
     @Test func anAddressChangedInTheBackgroundLeavesNothingUnsaved() async throws {
@@ -606,6 +658,15 @@ struct BrowserStoreTests {
         let url: URL?
     }
 
+    /// `until`, for a condition that has to be awaited.
+    private static func untilAsync(_ what: String, _ condition: () async -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(60)
+        while await !condition() {
+            guard ContinuousClock.now < deadline else { throw TimedOut(what: what) }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+    }
+
     private static func until(_ what: String, _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(60)
         while !condition() {
@@ -618,3 +679,7 @@ struct BrowserStoreTests {
         let what: String
     }
 }
+
+/// Little-endian bytes, for a WAV header.
+private func le(_ value: UInt32) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }
+private func le16(_ value: UInt16) -> Data { withUnsafeBytes(of: value.littleEndian) { Data($0) } }

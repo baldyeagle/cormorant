@@ -36,7 +36,12 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     ) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
         guard let session else { return (.allow, preferences) }
         preferences.preferredContentMode = session.requestedContentMode
-        return (await session.policy(for: navigationAction), preferences)
+        let policy = await session.policy(for: navigationAction)
+        if policy == .allow, navigationAction.targetFrame?.isMainFrame == true,
+           !Self.staysInDocument(navigationAction, from: webView.url) {
+            session.signIns.mainFrameWillLoad(navigationAction.request.url)
+        }
+        return (policy, preferences)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse) async -> WKNavigationResponsePolicy {
@@ -56,6 +61,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        session?.signIns.pageDidCommit()
         if let navigation { session?.navigationDidCommit(navigation) }
     }
 
@@ -64,6 +70,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
+        session?.signIns.loadDidFail()
         session?.navigationDidFail(navigation, error: error)
     }
 
@@ -73,6 +80,25 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         session?.webContentProcessDidTerminate()
+    }
+
+    /// A jump to a fragment of the page on screen: no new page, so no new main-frame load for sign-in.
+    private static func staysInDocument(_ action: WKNavigationAction, from current: URL?) -> Bool {
+        guard let target = action.request.url, target.fragment() != nil, let current,
+              ![.reload, .formSubmitted, .formResubmitted].contains(action.navigationType),
+              (action.request.httpMethod ?? "GET").uppercased() == "GET"
+        else { return false }
+        return SiteSignIns.isSameResource(target, current)
+    }
+
+    // MARK: Sign-in
+
+    /// A site asking for a username and password waits for the tab's sign-in sheet; everything else
+    /// (certificates, proxies) gets WebKit's own handling, as with no delegate.
+    func webView(_ webView: WKWebView, respondTo challenge: URLAuthenticationChallenge) async
+        -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        guard let session, SiteSignIns.asks(about: challenge) else { return (.performDefaultHandling, nil) }
+        return await session.signIns.ask(challenge, pageURL: webView.url)
     }
 
     // MARK: Windows

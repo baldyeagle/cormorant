@@ -574,13 +574,13 @@ struct BrowserStoreTests {
     }
 
     /// The store's own files: a defaults suite and a temporary directory, removed by `end`.
-    private struct Files {
+    struct Files {
         let suite: String
         let directory: URL
     }
 
-    private static func makeStore(handoffs: Set<DownloadHandoff> = [.walletPass, .calendar, .arModel], localFiles: Bool = false,
-                                  recordsDownloads: Bool = false, inbox: SharedInbox? = nil) throws
+    static func makeStore(handoffs: Set<DownloadHandoff> = [.walletPass, .calendar, .arModel], localFiles: Bool = false,
+                          recordsDownloads: Bool = false, inbox: SharedInbox? = nil) throws
         -> (BrowserStore, TestPlatform, Files) {
         let directory = URL.temporaryDirectory.appending(path: "cormorant-browser-tests-\(UUID().uuidString)", directoryHint: .isDirectory)
         let suite = "dev.baldyeagle.cormorant.browser-tests.\(UUID().uuidString)"
@@ -610,7 +610,7 @@ struct BrowserStoreTests {
     /// Where `makeStore(recordsDownloads: true)` keeps its downloads' record.
     private static func downloadRecord(in files: Files) -> URL { files.directory.appending(path: "downloads.json") }
 
-    private static func end(_ store: BrowserStore, files: Files) {
+    static func end(_ store: BrowserStore, files: Files) {
         store.terminateForTesting()
         UserDefaults.standard.removePersistentDomain(forName: files.suite)
         try? FileManager.default.removeItem(at: files.directory)
@@ -642,7 +642,7 @@ struct BrowserStoreTests {
     }
 
     /// Types `url` into a new tab and waits for its page to load.
-    private static func open(_ url: URL, in store: BrowserStore) async throws -> TabSession {
+    static func open(_ url: URL, in store: BrowserStore) async throws -> TabSession {
         store.submit(url.absoluteString)
         let deadline = ContinuousClock.now + .seconds(60)
         while store.activeSession?.webView.url == nil || store.activeSession?.isLoading != false {
@@ -654,7 +654,7 @@ struct BrowserStoreTests {
         return try #require(store.activeSession)
     }
 
-    private struct LoadTimeout: Error {
+    struct LoadTimeout: Error {
         let url: URL?
     }
 
@@ -667,7 +667,7 @@ struct BrowserStoreTests {
         }
     }
 
-    private static func until(_ what: String, _ condition: () -> Bool) async throws {
+    static func until(_ what: String, _ condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(60)
         while !condition() {
             guard ContinuousClock.now < deadline else { throw TimedOut(what: what) }
@@ -675,7 +675,7 @@ struct BrowserStoreTests {
         }
     }
 
-    private struct TimedOut: Error {
+    struct TimedOut: Error {
         let what: String
     }
 }

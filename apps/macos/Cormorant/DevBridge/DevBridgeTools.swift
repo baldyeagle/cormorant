@@ -310,6 +310,32 @@ final class DevBridgeTools {
                 return [.json(await inputResult(window, before: before))]
             },
 
+            Tool(name: "drag", description: """
+                A left-button drag from (x, y) to (toX, toY) in a window (window points from its top-left corner), \
+                fed to the app's own event queue as a pointer move, a press, `steps` drags (default 12) and a \
+                release, with the given modifiers on every event. Returns the first responder and any window \
+                that came up or went within a second.
+                """, properties: [
+                    "x": ["type": "number"], "y": ["type": "number"], "toX": ["type": "number"], "toY": ["type": "number"],
+                    "steps": ["type": "integer", "description": "Drag events between press and release (default 12)"],
+                    "window": ["type": "integer", "description": "A window number from list_windows (default the browser window)"],
+                    "modifiers": Self.modifiersSchema,
+                    "makeKey": ["type": "boolean", "description": "Make the window key first (default false)"],
+                    "activate": Self.activateSchema,
+                ], required: ["x", "y", "toX", "toY"]) { [unowned self] arguments in
+                let window = try targetWindow(arguments)
+                let start = try point(arguments, in: window)
+                guard let toX = arguments.double("toX", in: 0...100_000), let toY = arguments.double("toY", in: 0...100_000) else {
+                    throw DevBridgeFailure("toX and toY are needed")
+                }
+                let steps = Int(arguments.double("steps", in: 1...200) ?? 12)
+                let flags = try modifiers(arguments)
+                try await prepare(window, activate: arguments.bool("activate") == true, makeKey: arguments.bool("makeKey") == true)
+                let before = DevBridgeWindows.shown()
+                try await DevBridgeWindows.drag(from: start, to: CGPoint(x: toX, y: toY), steps: steps, in: window, modifiers: flags)
+                return [.json(await inputResult(window, before: before))]
+            },
+
             Tool(name: "focus", description: """
                 Makes the view at (x, y) in a window (or the nearest view around it that takes focus) the first \
                 responder, as clicking into a field does, without a click. The window is made key first if it can \

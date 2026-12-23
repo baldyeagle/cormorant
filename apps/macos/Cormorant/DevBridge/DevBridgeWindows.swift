@@ -164,6 +164,30 @@ enum DevBridgeWindows {
         try? await Task.sleep(for: .milliseconds(150))
     }
 
+    /// A left-button drag from `start` to `end` (window points from the top-left), in `steps` moves.
+    static func drag(from start: CGPoint, to end: CGPoint, steps: Int, in window: NSWindow, modifiers: NSEvent.ModifierFlags) async throws {
+        func event(_ type: NSEvent.EventType, at point: CGPoint) throws -> NSEvent {
+            let location = NSPoint(x: point.x, y: window.frame.height - point.y)
+            guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: modifiers,
+                                                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                 context: nil, eventNumber: 0, clickCount: type == .mouseMoved ? 0 : 1,
+                                                 pressure: type == .leftMouseUp || type == .mouseMoved ? 0 : 1),
+                  event.window === window else { throw DevBridgeFailure("Couldn't make a drag in the window") }
+            return event
+        }
+        NSApp.postEvent(try event(.mouseMoved, at: start), atStart: false)
+        NSApp.postEvent(try event(.leftMouseDown, at: start), atStart: false)
+        try? await Task.sleep(for: .milliseconds(30))
+        for step in 1...max(steps, 1) {
+            let share = CGFloat(step) / CGFloat(max(steps, 1))
+            let point = CGPoint(x: start.x + (end.x - start.x) * share, y: start.y + (end.y - start.y) * share)
+            NSApp.postEvent(try event(.leftMouseDragged, at: point), atStart: false)
+            try? await Task.sleep(for: .milliseconds(16))
+        }
+        NSApp.postEvent(try event(.leftMouseUp, at: end), atStart: false)
+        try? await Task.sleep(for: .milliseconds(150))
+    }
+
     struct Key {
         let characters: String
         let ignoringModifiers: String

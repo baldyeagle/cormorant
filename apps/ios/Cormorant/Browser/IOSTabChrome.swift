@@ -27,16 +27,19 @@ final class IOSTabChrome: NSObject, TabChrome, WKUIDelegate {
     @ObservationIgnored private var lastScrollY: CGFloat = 0
     @ObservationIgnored private var lastInsetTop: CGFloat = 0
     @ObservationIgnored private var scrollTravel: CGFloat = 0
+    @ObservationIgnored private var signInPresenter: SignInPresenter?
 
     private static let collapseDistance: CGFloat = 24
 
-    init(session: TabSession, platform: IOSBrowserPlatform, activeStripColor: @escaping (UIUserInterfaceStyle) -> UIColor?) {
+    init(session: TabSession, platform: IOSBrowserPlatform, favicons: FaviconStore,
+         activeStripColor: @escaping (UIUserInterfaceStyle) -> UIColor?) {
         self.session = session
         self.platform = platform
         self.activeStripColor = activeStripColor
         webView = session.webView
         pullToRefresh = PullToRefresh(webView: webView)
         super.init()
+        signInPresenter = SignInPresenter(session: session, favicons: favicons)
         webView.isFindInteractionEnabled = true
         pullToRefresh.onRefresh = { [weak session] in session?.reload() }
         // A tab adopting a link preview's page has one before anything here observes it.

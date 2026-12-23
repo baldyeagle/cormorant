@@ -110,6 +110,8 @@ public final class TabSession {
     @ObservationIgnored private(set) var isActiveTab = false
     /// On screen as a pane of the split in front without being its focused one (`BrowserStore.paneSessions`).
     @ObservationIgnored private(set) var isShownAsPane = false
+    /// Sites on this tab asking for a username and password, for the app's sign-in sheet.
+    public let signIns = SiteSignIns()
     /// Media is held while the tab loads unseen in the background; released when it's first shown.
     @ObservationIgnored private(set) var isMediaSuspendedUntilShown = false
 
@@ -357,6 +359,7 @@ public final class TabSession {
     }
 
     public func load(_ url: URL) {
+        signIns.userDidNavigate()
         lastRequestedURL = url
         let navigation: WKNavigation?
         if url.isFileURL {
@@ -475,6 +478,7 @@ public final class TabSession {
             webView.setAllMediaPlaybackSuspended(false)
         }
         chrome.tabDidBecomeActive()
+        signIns.tabDidBecomeActive()
         if needsReload { recoverFromCrash() }
     }
 
@@ -499,6 +503,7 @@ public final class TabSession {
         onClose = nil
         onDropForDownload = nil
         onProcessTerminated = nil
+        signIns.detach()
         chrome.sessionDidDetach()
     }
 
@@ -526,6 +531,7 @@ public final class TabSession {
     func didResignActiveTab() {
         isActiveTab = false
         chrome.tabDidResignActive()
+        signIns.tabDidResignActive()
     }
 
     // MARK: Called by the coordinator

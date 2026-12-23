@@ -25,7 +25,8 @@ final class IOSBrowserPlatform: BrowserPlatform {
     }
 
     func makeChrome(for session: TabSession, in store: BrowserStore) -> any TabChrome {
-        IOSTabChrome(session: session, platform: self, activeStripColor: { [weak store] in store?.stripUIColor(for: $0) })
+        IOSTabChrome(session: session, platform: self, favicons: store.favicons,
+                     activeStripColor: { [weak store] in store?.stripUIColor(for: $0) })
     }
 
     var canAddPasses: Bool { PKAddPassesViewController.canAddPasses() }

@@ -58,6 +58,13 @@ struct BrowserWindow: View {
                 PageOverlays(store: store)
                     .padding(8)
                     .padding(.leading, pageLeading - 8)
+                if let session = store.activeSession, let prompt = session.signIns.shown {
+                    SignInSheet(prompt: prompt, favicons: store.favicons) { session.signIns.answer(prompt.id, with: $0) }
+                        .id(prompt.id)
+                        .padding(8)
+                        .padding(.leading, pageLeading - 8)
+                        .transition(.opacity)
+                }
                 // In the margin above the page, so the page never moves for it.
                 if let session = store.activeSession, session.isLoading {
                     LoadingIndicator(color: store.state.activeSpace.color.loadingColor(dark: colorScheme == .dark),

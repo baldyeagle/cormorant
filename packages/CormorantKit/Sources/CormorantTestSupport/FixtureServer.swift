@@ -6,7 +6,8 @@ import Network
 /// Every path gets the same page, except those in `files` (a download's body and headers); `delays`
 /// holds back the first request for some, `holds` every request for some until the test calls
 /// `release(_:)`. With `signIn`, it stands in for a site behind a sign-in (Cloudflare Access, say):
-/// every request but `/login`'s without that cookie is sent to `/login`.
+/// every request but `/login`'s without that cookie is sent to `/login`. With `basicAuth`, some paths
+/// ask for a username and password the old way (HTTP Basic auth), and get a 401 page without them.
 /// Counts requests by path, so a test can tell a page that was loaded again from one that wasn't.
 public final class FixtureServer {
     public struct StartFailed: Error {}
@@ -25,6 +26,24 @@ public final class FixtureServer {
         }
     }
 
+    /// Paths that need a username and password (HTTP Basic auth). Without the right ones, a request
+    /// gets a 401 asking for them, whose page is titled `refusedTitle`.
+    public struct BasicAuth: Sendable {
+        public let paths: Set<String>
+        public let username: String
+        public let password: String
+        public let realm: String
+
+        public init(paths: Set<String>, username: String, password: String, realm: String) {
+            self.paths = paths
+            self.username = username
+            self.password = password
+            self.realm = realm
+        }
+
+        public static let refusedTitle = "Refused"
+    }
+
     public let port: UInt16
     private let listener: NWListener
     private let counts: Counts
@@ -36,11 +55,14 @@ public final class FixtureServer {
     /// - Parameter holds: paths whose requests go unanswered until `release(_:)` is called for them.
     /// - Parameter files: paths answered with a file instead of the page.
     /// - Parameter signIn: a cookie (`session=ok`) a request must carry, or be redirected to `/login`.
+    /// - Parameter basicAuth: paths that need a username and password.
     public init(html: String, delays: [String: Double] = [:], holds: Set<String> = [], files: [String: File] = [:],
-                signIn: String? = nil) throws {
+                signIn: String? = nil, basicAuth: BasicAuth? = nil) throws {
         let page = Self.response(File(contentType: "text/html; charset=utf-8", body: Data(html.utf8)))
         let fileResponses = files.mapValues(Self.response)
         let toLogin = Data("HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        let refused = basicAuth.map(Self.refusal)
+        let authorization = basicAuth.map { "Basic " + Data("\($0.username):\($0.password)".utf8).base64EncodedString() }
 
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -57,7 +79,11 @@ public final class FixtureServer {
                 let signedOut = signIn.map { cookie in
                     path != "/login" && !(data.map { Self.cookies(in: $0).contains(cookie) } ?? false)
                 } ?? false
-                let response = signedOut ? toLogin : path.flatMap { fileResponses[$0] } ?? page
+                let unauthorized = basicAuth.map { auth in
+                    path.map { auth.paths.contains($0) } == true
+                        && !(data.map { Self.header("authorization", in: $0) == authorization } ?? false)
+                } ?? false
+                let response = signedOut ? toLogin : unauthorized ? refused! : path.flatMap { fileResponses[$0] } ?? page
                 let send: @Sendable () -> Void = {
                     connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                 }
@@ -110,6 +136,25 @@ public final class FixtureServer {
             "Connection: close",
         ] + file.headers.map { "\($0.key): \($0.value)" }
         return Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8) + file.body
+    }
+
+    private static func refusal(_ auth: BasicAuth) -> Data {
+        let body = Data("<!doctype html><title>\(BasicAuth.refusedTitle)</title><p>401".utf8)
+        let lines = [
+            "HTTP/1.1 401 Unauthorized",
+            "WWW-Authenticate: Basic realm=\"\(auth.realm)\"",
+            "Content-Type: text/html; charset=utf-8",
+            "Content-Length: \(body.count)",
+            "Connection: close",
+        ]
+        return Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8) + body
+    }
+
+    /// The value of the request's header `name` (lowercase), if it has one.
+    private static func header(_ name: String, in request: Data) -> String? {
+        String(decoding: request, as: UTF8.self).split(separator: "\r\n")
+            .first { $0.lowercased().hasPrefix(name + ":") }
+            .map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) }
     }
 
     /// The request's cookies, `name=value` each.

@@ -648,7 +648,7 @@ struct PageCaptureOverlay: View {
     }
 
     private var hint: some View {
-        (Text("Drag over the page to capture it") + Text(" · esc to cancel").foregroundStyle(.white.opacity(0.6)))
+        Text("Drag over the page to capture it\(Text(" · esc to cancel").foregroundStyle(.white.opacity(0.6)))")
             .font(.system(size: 13.5))
             .foregroundStyle(.white)
             .padding(.vertical, 7)

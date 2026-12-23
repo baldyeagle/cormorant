@@ -123,8 +123,20 @@ struct BrowserWindow: View {
                             })
                         .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: centered ? .top : .topLeading)))
                 }
+                let switcher = commands.tabSwitcher
+                if switcher.isShown, let list = switcher.list {
+                    let pageWidth = proxy.size.width - pageLeading - 8
+                    // Centred over the page, as Arc's; over the whole window when the page is too narrow.
+                    let overPage = pageWidth >= TabSwitcherPanel.comfortableWidth(for: list.tabIDs.count)
+                    let room = overPage ? pageWidth : proxy.size.width - 16
+                    TabSwitcherPanel(switcher: switcher, list: list, store: store, width: room)
+                        .frame(width: room, height: proxy.size.height)
+                        .offset(x: overPage ? pageLeading : 8)
+                        .transition(.opacity)
+                }
             }
             .animation(.easeOut(duration: 0.12), value: barMode)
+            .animation(.easeOut(duration: 0.1), value: commands.tabSwitcher.isShown)
             .animation(.easeOut(duration: 0.2), value: store.activeSession?.isLoading == true)
             .background(spaceTint)
             .background(WindowChrome(showsButtons: commands.showsSidebar || peekHasButtons) { x in
@@ -137,6 +149,11 @@ struct BrowserWindow: View {
                 } else if x > commands.sidebarWidth + 32 {
                     peeksSidebar = false
                 }
+            } pressTaken: { point in
+                // While the Tab Switcher's keys are held a click is its own: ⌃ held, it would be a
+                // right-click (a ⌘ binding's, a ⌘-click) on whatever's under it. On a card it shows that
+                // tab; anywhere else it puts the switcher away.
+                commands.tabSwitcher.takePress(at: point)
             } pointerPressed: { point in
                 // Nothing covers the page while the bar is up, so it still scrolls; a click outside the
                 // bar puts it away and goes on to what was clicked.
@@ -159,6 +176,11 @@ struct BrowserWindow: View {
             }
         }
         .onChange(of: barMode) { barMove = .zero }
+        // Its tabs are this Space's.
+        .onChange(of: store.state.activeSpaceID) { commands.tabSwitcher.cancel() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if (note.object as? NSWindow) === (platform.backgroundStage as? NSView)?.window { commands.tabSwitcher.cancel() }
+        }
         #if DEBUG
         .onChange(of: peekIsOut) { _, out in DevBridge.sidebarPeeks = out }
         #endif
@@ -328,6 +350,8 @@ struct BrowserWindow: View {
 private struct WindowChrome: NSViewRepresentable {
     let showsButtons: Bool
     let pointerMoved: (CGFloat) -> Void
+    /// A press (either button) taken before anything under it sees it; false lets it through.
+    let pressTaken: (CGPoint) -> Bool
     let pointerPressed: (CGPoint) -> Void
     /// Where the sidebar on screen ends, nil with none: two fingers swiped sideways over it switch Space.
     let sidebarReach: () -> CGFloat?
@@ -338,6 +362,7 @@ private struct WindowChrome: NSViewRepresentable {
     func updateNSView(_ view: ChromeView, context: Context) {
         view.showsButtons = showsButtons
         view.pointerMoved = pointerMoved
+        view.pressTaken = pressTaken
         view.pointerPressed = pointerPressed
         view.sidebarReach = sidebarReach
         view.swipedSidebar = swipedSidebar
@@ -348,6 +373,7 @@ private struct WindowChrome: NSViewRepresentable {
             didSet { apply() }
         }
         var pointerMoved: ((CGFloat) -> Void)?
+        var pressTaken: ((CGPoint) -> Bool)?
         var pointerPressed: ((CGPoint) -> Void)?
         var sidebarReach: (() -> CGFloat?)?
         var swipedSidebar: ((SidebarSwipe) -> Void)?
@@ -366,15 +392,18 @@ private struct WindowChrome: NSViewRepresentable {
             guard let window else { return }
             window.isMovableByWindowBackground = true
             window.acceptsMouseMovedEvents = true
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .leftMouseDown, .scrollWheel]) {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .leftMouseDown, .rightMouseDown,
+                                                                  .scrollWheel]) {
                 [weak self] event in
                 guard let self, event.window === self.window else { return event }
                 let location = event.locationInWindow
+                let height = self.window?.contentView?.bounds.height ?? 0
+                let point = CGPoint(x: location.x, y: height - location.y)
                 if event.type == .scrollWheel {
                     return swiped(event) ? nil : event
-                } else if event.type == .leftMouseDown {
-                    let height = self.window?.contentView?.bounds.height ?? 0
-                    pointerPressed?(CGPoint(x: location.x, y: height - location.y))
+                } else if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                    if pressTaken?(point) == true { return nil }
+                    if event.type == .leftMouseDown { pointerPressed?(point) }
                 } else {
                     pointerMoved?(location.x)
                 }

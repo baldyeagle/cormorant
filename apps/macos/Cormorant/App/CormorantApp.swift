@@ -58,8 +58,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         DevBridge.startIfAsked(app: self)
         #endif
-        commandBarKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let taken = MainActor.assumeIsolated { self?.takeEarlyKey(event) == true }
+        commandBarKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            let taken = MainActor.assumeIsolated {
+                guard let self else { return false }
+                if event.type == .flagsChanged {
+                    self.commands.tabSwitcher.modifiersChanged(to: event.modifierFlags)
+                    return false
+                }
+                return self.takeTabSwitcherKey(event) || self.takeEarlyKey(event)
+            }
             return taken ? nil : event
         }
         // CloudKit's silent pushes, for sync: no prompt, nothing shown.
@@ -110,6 +117,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
+    /// The Tab Switcher's key (⌃⇥, or whatever it's bound to; ⇧ added goes back), taken before the page
+    /// as Open Command Bar's is: it has no menu item, and pages keep ⌃⇥ for their own tabs. Each repeat
+    /// of a held key moves on. While the switcher is up every key is its: Escape puts it away, the rest
+    /// do nothing until ⌃ is let go. Only in the browser window, never over a dialog or while Settings
+    /// records a key.
+    private func takeTabSwitcherKey(_ event: NSEvent) -> Bool {
+        let switcher = commands.tabSwitcher
+        if switcher.isActive, !switcher.holds(event.modifierFlags) {
+            // Its keys went up where the app didn't see it: as if let go, and the key goes on.
+            switcher.letGo()
+            return false
+        }
+        if switcher.isActive {
+            // Escape.
+            if event.keyCode == 53 { switcher.cancel() }
+            else if let press = KeyCombo(event), let key = store.settings.keybindings.combo(for: .tabSwitcher),
+                    press == key || press == key.shifted {
+                switcher.press(backwards: press == key.shifted, key: key, store: store)
+            }
+            return true
+        }
+        guard !ShortcutRecording.isActive, !event.modifierFlags.isDisjoint(with: [.command, .control]),
+              let press = KeyCombo(event), let key = store.settings.keybindings.combo(for: .tabSwitcher),
+              press == key || press == key.shifted,
+              event.window === (platform.backgroundStage as? NSView)?.window else { return false }
+        guard NSApp.modalWindow == nil, event.window?.attachedSheet == nil, store.isLoaded else { return true }
+        switcher.press(backwards: press == key.shifted, key: key, store: store)
+        return true
+    }
+
     /// The store isn't told when the app goes inactive: a Mac app keeps running behind others, and
     /// the store saves on its own until it quits. Live folders stop refreshing behind other apps.
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -118,6 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        commands.tabSwitcher.cancel()
         liveFolders.appDidResignActive()
     }
 
@@ -219,6 +257,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 /// What the menu bar and the window share.
 @Observable
 final class WindowCommands {
+    /// ⌃Tab's, while its keys are held.
+    let tabSwitcher = TabSwitcher()
     /// The command bar is up editing this tab's address.
     var isEditingAddress = false
     /// Which: Arc's whole command bar over the page (Open Command Bar), or the drop-down from the sidebar's address.

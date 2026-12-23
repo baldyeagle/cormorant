@@ -403,6 +403,25 @@ final class DevBridgeTools {
                 return [.json(await inputResult(window, before: before))]
             },
 
+            Tool(name: "set_modifiers", description: """
+                Sets which modifier keys are held, as a flagsChanged event in the browser window: press_key's \
+                modifiers aren't held after it, so a press with ⌃ that waits for ⌃ to be let go (the Tab \
+                Switcher's ⌃⇥) waits until this sets none.
+                """, properties: [
+                    "modifiers": Self.modifiersSchema,
+                ]) { [unowned self] arguments in
+                let window = try targetWindow(arguments, orKey: true)
+                let flags = try modifiers(arguments)
+                guard let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: flags,
+                                                   timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                                   context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+                                                   keyCode: 59)
+                else { throw DevBridgeFailure("Couldn't make a modifier event") }
+                NSApp.postEvent(event, atStart: false)
+                try await Task.sleep(for: .milliseconds(100))
+                return [.json(state())]
+            },
+
             Tool(name: "accessibility_tree", description: """
                 A window's accessibility tree as the app gives it (in-process, no Accessibility permission): each \
                 element's class, role, subrole, label, title, value, identifier, placeholder, whether focused, and \
@@ -631,6 +650,10 @@ final class DevBridgeTools {
         }
         result["sidebar"] = ["shown": commands.showsSidebar, "peeking": DevBridge.sidebarPeeks, "width": commands.sidebarWidth]
         result["finding"] = commands.isFinding
+        let switcher = commands.tabSwitcher
+        result["tabSwitcher"] = switcher.list.map { list -> [String: Any] in
+            ["shown": switcher.isShown, "tabs": list.tabIDs.map(\.uuidString), "chosen": list.selectedTabID.uuidString]
+        } ?? NSNull()
         result["commandBar"] = nullable(commandBarMode())
         if let pageArea = bridge.pageArea, let window {
             let frame = pageArea.pageView.convert(pageArea.pageView.bounds, to: nil)

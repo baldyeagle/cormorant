@@ -110,6 +110,32 @@ import Testing
         #expect(Keybindings.refusal(of: combo("1", [.command, .shift]), for: .switchToSpace) != nil)
     }
 
+    @Test func theTabSwitcherGoesBackWithShift() {
+        var keys = Keybindings()
+        #expect(keys.command(for: combo("tab", .control)) == .tabSwitcher)
+        #expect(keys.command(for: combo("tab", [.control, .shift])) == .tabSwitcher)
+        #expect(keys.symbols(for: .tabSwitcher) == "⌃⇥ / ⌃⇧⇥")
+        // ⇧ is going back, so a key with it can't be the switcher's.
+        #expect(Keybindings.refusal(of: combo("tab", [.control, .shift]), for: .tabSwitcher) != nil)
+        #expect(Keybindings.refusal(of: combo("tab", [.control, .option]), for: .tabSwitcher) == nil)
+        // A key that's its going back is taken from it too.
+        let displaced = keys.bind(.newTab, to: combo("tab", [.control, .shift]))
+        #expect(displaced == [.tabSwitcher])
+        #expect(keys.combo(for: .tabSwitcher) == nil)
+        keys.bind(.tabSwitcher, to: combo("j", [.command, .option]))
+        #expect(keys.command(for: combo("j", [.command, .option, .shift])) == .tabSwitcher)
+    }
+
+    @Test func aNewDefaultDoesntTakeAKeyAlreadyGivenToAnother() throws {
+        // Saved before the Tab Switcher had ⌃⇥ (or ⌃⇧⇥) as its default.
+        let saved = #"{"newTab":{"key":{"_0":{"key":"tab","modifiers":5}}}}"#
+        let keys = try JSONDecoder().decode(Keybindings.self, from: Data(saved.utf8))
+        #expect(keys.combo(for: .newTab) == combo("tab", [.control, .shift]))
+        #expect(keys.command(for: combo("tab", [.control, .shift])) == .newTab)
+        #expect(keys.combo(for: .tabSwitcher) == nil)
+        #expect(keys.command(for: combo("tab", .control)) == nil)
+    }
+
     @Test func invisibleKeysAreNoKeys() {
         #expect(KeyCombo(key: "\u{1b}", modifiers: .command) == nil)
         #expect(KeyCombo(key: "\u{7f}", modifiers: .command) == nil)

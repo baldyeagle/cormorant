@@ -36,8 +36,9 @@ struct ShortcutsSettings: View {
             } footer: {
                 Text("""
                     Click a shortcut, then type the new one: it replaces the default, which then does nothing. \
-                    Esc stops; Delete leaves the command with none. A shortcut needs ⌘ or ⌃. Open Command Bar's \
-                    shortcut works on every page; the others let a page that uses the same keys have them first.
+                    Esc stops; Delete leaves the command with none. A shortcut needs ⌘ or ⌃. Open Command Bar's and the \
+                    Tab Switcher's shortcuts work on every page; the others let a page that uses the same keys have \
+                    them first. The Tab Switcher goes back with ⇧ added.
                     """)
                     .font(.footnote)
                     .foregroundStyle(.secondary)

@@ -132,17 +132,17 @@ struct TabSwitcherPanel: View {
     let width: CGFloat
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let spacing: CGFloat = 4
-    private static let padding: CGFloat = 10
+    private static let spacing: CGFloat = 6
+    private static let padding: CGFloat = 12
     /// Clear of the edges of the room it's given, each side.
     private static let margin: CGFloat = 24
-    private static let cardWidths: ClosedRange<CGFloat> = 72...168
+    private static let cardWidths: ClosedRange<CGFloat> = 96...240
 
     /// The room `count` cards need at their smallest comfortable width: less, and the panel is
     /// centred over the whole window instead of the page.
     static func comfortableWidth(for count: Int) -> CGFloat {
         let count = CGFloat(max(count, 1))
-        return count * 104 + (count - 1) * spacing + 2 * (padding + margin)
+        return count * 140 + (count - 1) * spacing + 2 * (padding + margin)
     }
 
     var body: some View {
@@ -162,11 +162,11 @@ struct TabSwitcherPanel: View {
         .padding(Self.padding)
         // As the command bar's: nearly opaque, so the page under it never sets its color.
         .background {
-            RoundedRectangle(cornerRadius: 16).fill(.ultraThinMaterial)
-            RoundedRectangle(cornerRadius: 16).fill(surface)
+            RoundedRectangle(cornerRadius: 18).fill(.ultraThinMaterial)
+            RoundedRectangle(cornerRadius: 18).fill(surface)
         }
         .overlay {
-            RoundedRectangle(cornerRadius: 16)
+            RoundedRectangle(cornerRadius: 18)
                 .strokeBorder(colorScheme == .dark ? .white.opacity(0.12) : .black.opacity(0.12), lineWidth: 0.5)
         }
         .shadow(color: .black.opacity(colorScheme == .dark ? 0.5 : 0.25), radius: 40, y: 15)
@@ -194,22 +194,22 @@ private struct TabSwitcherCard: View {
     let tint: Color
     @Environment(\.colorScheme) private var colorScheme
 
-    private static let inset: CGFloat = 6
+    private static let inset: CGFloat = 7
 
     var body: some View {
         let thumbWidth = width - 2 * Self.inset
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             thumbnail
                 .frame(width: thumbWidth, height: (thumbWidth * 0.625).rounded())
-                .clipShape(.rect(cornerRadius: 7))
+                .clipShape(.rect(cornerRadius: 8))
                 .overlay {
-                    RoundedRectangle(cornerRadius: 7)
+                    RoundedRectangle(cornerRadius: 8)
                         .strokeBorder(colorScheme == .dark ? .white.opacity(0.14) : .black.opacity(0.12), lineWidth: 0.5)
                 }
             HStack(spacing: 6) {
-                Favicon(url: tab.url ?? tab.pinnedURL, store: store, size: 14)
+                Favicon(url: tab.url ?? tab.pinnedURL, store: store, size: 16)
                 Text(title)
-                    .font(.system(size: 12))
+                    .font(.system(size: 13))
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -218,8 +218,8 @@ private struct TabSwitcherCard: View {
         .padding(Self.inset)
         .padding(.bottom, 2)
         .frame(width: width)
-        .background(isSelected ? tint.opacity(colorScheme == .dark ? 0.3 : 0.18) : .clear, in: .rect(cornerRadius: 11))
-        .contentShape(.rect(cornerRadius: 11))
+        .background(isSelected ? tint.opacity(colorScheme == .dark ? 0.3 : 0.18) : .clear, in: .rect(cornerRadius: 13))
+        .contentShape(.rect(cornerRadius: 13))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
@@ -239,7 +239,7 @@ private struct TabSwitcherCard: View {
         } else {
             Rectangle()
                 .fill(.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
-                .overlay { Favicon(url: tab.url ?? tab.pinnedURL, store: store, size: 28) }
+                .overlay { Favicon(url: tab.url ?? tab.pinnedURL, store: store, size: 32) }
         }
     }
 }

@@ -80,12 +80,15 @@ public struct KeyCombo: Hashable, Sendable, Codable {
 
     /// The same modifiers with another key.
     func with(key: String) -> KeyCombo { KeyCombo(key: key, modifiers: modifiers) ?? self }
+
+    /// The same key with ⇧ too.
+    public var shifted: KeyCombo { KeyCombo(key: key, modifiers: modifiers.union(.shift)) ?? self }
 }
 
 /// What a key can be bound to: the menu commands, in the Settings page's order.
 public enum KeyCommand: String, CaseIterable, Sendable, Codable {
     case openCommandBar, newTab, back, forward, reload, reloadIgnoringCache, find, findNext, findPrevious, pasteAndGo, capture
-    case closeTab, reopenClosedTab, duplicateTab, pinTab, copyLink, copyRawURL
+    case closeTab, reopenClosedTab, duplicateTab, pinTab, copyLink, copyRawURL, tabSwitcher
     case toggleSidebar, closeWindow
     case switchToSpace, newSpace, editSpace
 
@@ -108,7 +111,7 @@ public enum KeyCommand: String, CaseIterable, Sendable, Codable {
         switch self {
         case .openCommandBar, .newTab, .back, .forward, .reload, .reloadIgnoringCache, .find, .findNext, .findPrevious,
              .pasteAndGo, .capture: .browsing
-        case .closeTab, .reopenClosedTab, .duplicateTab, .pinTab, .copyLink, .copyRawURL: .tabs
+        case .closeTab, .reopenClosedTab, .duplicateTab, .pinTab, .copyLink, .copyRawURL, .tabSwitcher: .tabs
         case .toggleSidebar, .closeWindow: .window
         case .switchToSpace, .newSpace, .editSpace: .spaces
         }
@@ -133,6 +136,7 @@ public enum KeyCommand: String, CaseIterable, Sendable, Codable {
         case .duplicateTab: "Duplicate Tab"
         case .copyLink: PageCommand.copyURL.title
         case .copyRawURL: PageCommand.copyRawURL.title
+        case .tabSwitcher: "Tab Switcher"
         case .toggleSidebar: "Show or Hide Sidebar"
         case .closeWindow: "Close Window"
         case .switchToSpace: "Switch to Space 1–9"
@@ -144,6 +148,10 @@ public enum KeyCommand: String, CaseIterable, Sendable, Codable {
     /// Switch to Space's key is a number: its modifiers with 1 through 9, one per Space in order. It's
     /// stored with 1.
     public var takesNumber: Bool { self == .switchToSpace }
+
+    /// The Tab Switcher's key goes back through the tabs with ⇧ added (Arc's ⌃⇧⇥), so it can't have ⇧
+    /// itself. It's held: letting go of its other keys shows the tab chosen.
+    public var takesShiftForBack: Bool { self == .tabSwitcher }
 
     public var defaultCombo: KeyCombo? {
         switch self {
@@ -167,13 +175,18 @@ public enum KeyCommand: String, CaseIterable, Sendable, Codable {
         case .closeWindow: .init("w", [.command, .shift])
         case .switchToSpace: .init("1", .control)
         case .newSpace: .init("n", [.control, .shift])
+        // Arc's.
+        case .tabSwitcher: .init("tab", .control)
         case .duplicateTab, .copyRawURL, .editSpace: nil
         }
     }
 
-    /// Every key press it answers to: nine for Switch to Space, else its one.
+    /// Every key press it answers to: nine for Switch to Space, two for the Tab Switcher (⇧ goes back),
+    /// else its one.
     public func presses(of combo: KeyCombo) -> [KeyCombo] {
-        takesNumber ? (1...9).map { combo.with(key: "\($0)") } : [combo]
+        if takesNumber { return (1...9).map { combo.with(key: "\($0)") } }
+        if takesShiftForBack { return [combo, combo.shifted] }
+        return [combo]
     }
 }
 
@@ -206,12 +219,21 @@ public struct Keybindings: Hashable, Sendable, Codable {
         try container.encode(changes)
     }
 
-    /// The key it answers to, or nil for none. Switch to Space's is the one for Space 1.
+    /// The key it answers to, or nil for none. Switch to Space's is the one for Space 1. A default is
+    /// none while a key the user gave another command answers to any of its presses: a command added
+    /// later, with a default someone had already given to something else, doesn't take it back.
     public func combo(for command: KeyCommand) -> KeyCombo? {
         switch changes[command.rawValue] {
-        case .key(let combo): combo
-        case .unbound: nil
-        case nil: command.defaultCombo
+        case .key(let combo): return combo
+        case .unbound: return nil
+        case nil:
+            guard let combo = command.defaultCombo else { return nil }
+            let presses = Set(command.presses(of: combo))
+            let taken = changes.contains { name, change in
+                guard case .key(let theirs) = change, let other = KeyCommand(rawValue: name), other != command else { return false }
+                return !presses.isDisjoint(with: other.presses(of: theirs))
+            }
+            return taken ? nil : combo
         }
     }
 
@@ -221,11 +243,13 @@ public struct Keybindings: Hashable, Sendable, Codable {
         return combo.with(key: "\(index + 1)")
     }
 
-    /// As the Settings page shows it: "⇧⌘P", "⌃1 … ⌃9" for Switch to Space; nil for none.
+    /// As the Settings page shows it: "⇧⌘P", "⌃1 … ⌃9" for Switch to Space, "⌃⇥ / ⌃⇧⇥" for the Tab
+    /// Switcher; nil for none.
     public func symbols(for command: KeyCommand) -> String? {
         guard let combo = combo(for: command) else { return nil }
-        guard command.takesNumber else { return combo.symbols }
-        return "\(combo.symbols) … \(combo.with(key: "9").symbols)"
+        if command.takesNumber { return "\(combo.symbols) … \(combo.with(key: "9").symbols)" }
+        if command.takesShiftForBack { return "\(combo.symbols) / \(combo.shifted.symbols)" }
+        return combo.symbols
     }
 
     /// The user gave it a key, or none, in place of its default.
@@ -273,6 +297,9 @@ public struct Keybindings: Hashable, Sendable, Codable {
         }
         guard !combo.modifiers.isDisjoint(with: [.command, .control]) else {
             return "Use ⌘ or ⌃ in a shortcut, so it isn't typing."
+        }
+        if command.takesShiftForBack, combo.modifiers.contains(.shift) {
+            return "Use a shortcut without ⇧: with ⇧ it goes back through the tabs."
         }
         for press in command.presses(of: combo) {
             if let use = reserved[press] { return "\(press.symbols) is \(use)." }

@@ -54,7 +54,8 @@ struct BrowserWindow: View {
             let pageLeading = isDocked ? commands.sidebarWidth : 8
             ZStack(alignment: .topLeading) {
                 PageArea(store: store, webView: store.activeSession?.webView, split: splitLayout, leading: pageLeading,
-                         platform: platform, swipeTarget: pageSwipeTarget)
+                         platform: platform, swipeTarget: pageSwipeTarget, captureRequest: commands.captureRequest,
+                         barIsUp: barMode != nil)
                 PageOverlays(store: store)
                     .padding(8)
                     .padding(.leading, pageLeading - 8)
@@ -606,6 +607,10 @@ private struct PageArea: NSViewRepresentable {
     let platform: MacBrowserPlatform
     /// The page's tab (nil) or a pane's, for the back/forward swipe.
     let swipeTarget: (_ paneID: UUID?) -> PageSwipe.Target?
+    /// File › Capture…, the last time it was chosen.
+    let captureRequest: UUID?
+    /// The command bar is up: a capture goes, so its keys (Return, Esc) are the bar's.
+    let barIsUp: Bool
     @Environment(\.colorScheme) private var colorScheme
 
     func makeNSView(context: Context) -> PageAreaView {
@@ -621,6 +626,9 @@ private struct PageArea: NSViewRepresentable {
         view.splitView.onResize = { splitID, fractions in store.setPaneFractions(splitID, fractions) }
         view.onPressPane = { tabID in store.focusPane(tabID) }
         view.store = store
+        view.capture.showToast = { store.showToast($0) }
+        view.capture.dismissToast = { store.dismissToast($0) }
+        view.capture.skip(request: captureRequest)
         platform.backgroundStage = view
         return view
     }
@@ -630,6 +638,8 @@ private struct PageArea: NSViewRepresentable {
         view.splitView.ringColor = NSColor(store.state.activeSpace.color.color)
         view.show(webView, split: split)
         view.setLeading(leading, animated: context.transaction.animation != nil)
+        if barIsUp { view.capture.cancel() }
+        view.capture.handle(request: captureRequest)
     }
 
     /// Background tabs load on `stage`, at the page's size so they need no relayout once shown, just
@@ -650,6 +660,8 @@ private struct PageArea: NSViewRepresentable {
         fileprivate let dropZone = PageDropZone()
         /// Takes a sidebar tab dragged over the page, over the web views that would otherwise.
         private let dropReceiver = PageDropReceiver()
+        /// Capture: over the page and the panes, so a drag across them stays its own.
+        let capture = PageCaptureView()
         private var webView: WKWebView?
         private var leading: CGFloat = 8
         /// Where the page's leading edge is drawn: `leading` itself, or on its way there.
@@ -682,6 +694,12 @@ private struct PageArea: NSViewRepresentable {
             addSubview(splitView)
             addSubview(dropReceiver)
             addSubview(dropZone)
+            addSubview(capture)
+            capture.pages = { [unowned self] in shownPages }
+            capture.focusPane = { [unowned self] windowPoint in
+                if !splitView.isHidden, let tabID = splitView.paneID(atWindowPoint: windowPoint) { onPressPane(tabID) }
+            }
+            capture.splitView = { [unowned self] in splitView.isHidden ? nil : splitView }
             dropReceiver.dropHandler = self
             splitView.swipeTarget = { [unowned self] in swipeTarget($0) }
             updateColors()
@@ -695,6 +713,10 @@ private struct PageArea: NSViewRepresentable {
         /// split the panes take the page's place, `newWebView` (the focused one's) among them. The page's tab
         /// becoming a pane makes room for the others; a pane left alone grows back to the whole page.
         func show(_ newWebView: WKWebView?, split: SplitLayout?) {
+            capture.layoutKey = split.map { split -> AnyHashable in
+                [AnyHashable(split.splitID), AnyHashable(split.axis), AnyHashable(split.panes.map(\.tabID)), AnyHashable(split.fractions)]
+            } ?? newWebView.map { AnyHashable(ObjectIdentifier($0)) }
+            defer { capture.pagesChanged() }
             if let split {
                 // The tab alone on the page, if it's one of the split's panes now.
                 let single = splitView.isHidden ? split.panes.first { $0.webView === webView && webView != nil }?.tabID : nil
@@ -740,6 +762,7 @@ private struct PageArea: NSViewRepresentable {
 
         /// A split's last pane has grown to the whole page: the page shows it, with the keys if a pane had them.
         private func endSplit() {
+            defer { capture.pagesChanged() }
             let hadKeys = keysAreIn(splitView)
             splitView.show(nil)
             splitView.isHidden = true
@@ -749,6 +772,17 @@ private struct PageArea: NSViewRepresentable {
                 page.addSubview(webView, positioned: .below, relativeTo: cover)
                 if hadKeys { window?.makeFirstResponder(webView) }
             }
+        }
+
+        /// The pages on screen: the tab's, or the split's panes'.
+        private var shownPages: [WKWebView] {
+            func webViews(in view: NSView) -> [WKWebView] {
+                if let webView = view as? WKWebView { return [webView] }
+                return view.subviews.flatMap(webViews)
+            }
+            if !splitView.isHidden { return webViews(in: splitView) }
+            guard let webView, webView.superview === page, !page.isHidden else { return [] }
+            return [webView]
         }
 
         /// The window's keys go to something in `view`.
@@ -878,8 +912,9 @@ private struct PageArea: NSViewRepresentable {
                 // A press ends any sidebar drag, so the page's drop catcher is out of the way of the
                 // hit-tests below, whichever of the press monitors runs first.
                 if event.type == .leftMouseDown { SidebarDropState.started = nil }
-                // A click in a pane focuses it, and goes on to the page.
-                if event.type != .scrollWheel, !splitView.isHidden, isOver(splitView, event),
+                // A click in a pane focuses it, and goes on to the page; not a capture's, which would
+                // switch the page out from under it.
+                if event.type != .scrollWheel, !splitView.isHidden, isOver(splitView, event), !capture.takes(event),
                    let tabID = splitView.paneID(atWindowPoint: event.locationInWindow) {
                     onPressPane(tabID)
                 }
@@ -947,6 +982,7 @@ private struct PageArea: NSViewRepresentable {
         private func placePage() {
             dropZone.frame = bounds
             dropReceiver.frame = restingPageFrame
+            capture.frame = restingPageFrame
             if !swipe.isSwiping { page.frame = restingPageFrame }
             splitView.frame = restingPageFrame
             swipe.placeCover()

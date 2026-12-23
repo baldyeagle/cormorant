@@ -59,7 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DevBridge.startIfAsked(app: self)
         #endif
         commandBarKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            let taken = MainActor.assumeIsolated { self?.takeCommandBarKey(event) == true }
+            let taken = MainActor.assumeIsolated { self?.takeEarlyKey(event) == true }
             return taken ? nil : event
         }
         // CloudKit's silent pushes, for sync: no prompt, nothing shown.
@@ -81,15 +81,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// github.dev, Colab), where Arc's bar won. Its other shortcuts leave the page first go. Not while a
     /// modal is up, when the menu item wouldn't act either, nor while Settings records a key. A held key
     /// does it once: each repeat would put the bar away and back.
-    private func takeCommandBarKey(_ event: NSEvent) -> Bool {
+    ///
+    /// Capture's too (⇧⌘2): a shifted number's menu key didn't match the press (it beeped), as a shortcut
+    /// taken here by its unshifted key always does. And Copy URL's (⇧⌘C), Arc's Supercopy, which a page
+    /// could claim (Google Docs' word count) or lose on its way back from the page, so it sometimes
+    /// copied nothing.
+    private func takeEarlyKey(_ event: NSEvent) -> Bool {
         // Typing passes straight through: a shortcut has ⌘ or ⌃.
         guard !event.modifierFlags.isDisjoint(with: [.command, .control]), !ShortcutRecording.isActive,
-              let press = KeyCombo(event),
-              store.settings.keybindings.command(for: press) == .openCommandBar else { return false }
+              let press = KeyCombo(event), let command = store.settings.keybindings.command(for: press),
+              [.openCommandBar, .capture, .copyLink].contains(command) else { return false }
         if event.isARepeat { return true }
-        // Over a dialog, nothing: taken, so the menu item doesn't open the bar under it either.
+        // Over a dialog, nothing: taken, so the menu item doesn't act under it either.
         guard NSApp.modalWindow == nil, NSApp.windows.allSatisfy({ $0.attachedSheet == nil }) else { return true }
-        commands.toggleEditingAddress(in: store)
+        switch command {
+        case .capture:
+            // Only in the browser window, and only on a page, as the menu item is enabled.
+            guard let window = event.window, window === (platform.backgroundStage as? NSView)?.window,
+                  commands.canCapture(in: store) else { return false }
+            commands.requestCapture()
+        case .copyLink:
+            guard event.window === (platform.backgroundStage as? NSView)?.window, store.activeTab?.url != nil else { return false }
+            store.copyActivePageLink()
+            commands.isEditingAddress = false
+        default:
+            commands.toggleEditingAddress(in: store)
+        }
         return true
     }
 
@@ -209,6 +226,23 @@ final class WindowCommands {
     var isFinding = false
     /// Find Next and Previous (`backwards`), or nil to put the cursor back in the find field.
     var findRequest = FindRequest(backwards: nil)
+    /// File › Capture…: a new one each time it's chosen.
+    var captureRequest: UUID?
+
+    /// File › Capture… is enabled: a page is on screen (in a split, in any pane), with no new tab's bar over it.
+    func canCapture(in store: BrowserStore) -> Bool {
+        guard !store.isComposingNewTab else { return false }
+        if store.activeSplit != nil, store.paneSessions.count > 1 {
+            return store.paneSessions.contains { store.state.tab($0.tabID)?.url != nil }
+        }
+        return store.activeTab?.url != nil
+    }
+
+    /// File › Capture…: the page dims and waits for a drag; the command bar goes.
+    func requestCapture() {
+        isEditingAddress = false
+        captureRequest = UUID()
+    }
 
     struct FindRequest: Equatable {
         let id = UUID()
@@ -306,7 +340,7 @@ struct BrowserCommands: Commands {
             }
             .keyboardShortcut(keys.shortcut(.duplicateTab))
             .disabled(!(store.state.activeTabID.map(store.canDuplicate) ?? false))
-            // Shows the key; `AppDelegate.takeCommandBarKey` takes it, before a page can.
+            // Shows the key; `AppDelegate.takeEarlyKey` takes it, before a page can.
             Button("Open Command Bar") { commands.toggleEditingAddress(in: store) }
                 .keyboardShortcut(keys.shortcut(.openCommandBar))
         }
@@ -355,6 +389,12 @@ struct BrowserCommands: Commands {
             .keyboardShortcut(keys.shortcut(.closeTab))
             Button("Close Window") { NSApp.keyWindow?.performClose(nil) }
                 .keyboardShortcut(keys.shortcut(.closeWindow))
+            Divider()
+            // Holding ⌘⇧ and dragging over the page does the same, with no menu.
+            // Shows the key; `AppDelegate.takeEarlyKey` takes it.
+            Button(KeyCommand.capture.title) { commands.requestCapture() }
+                .keyboardShortcut(keys.shortcut(.capture))
+                .disabled(!commands.canCapture(in: store))
         }
         CommandMenu("Page") {
             Button("Back") { shownSession?.goBack() }

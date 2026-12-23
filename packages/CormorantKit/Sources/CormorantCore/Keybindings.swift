@@ -84,7 +84,7 @@ public struct KeyCombo: Hashable, Sendable, Codable {
 
 /// What a key can be bound to: the menu commands, in the Settings page's order.
 public enum KeyCommand: String, CaseIterable, Sendable, Codable {
-    case openCommandBar, newTab, back, forward, reload, reloadIgnoringCache, find, findNext, findPrevious, pasteAndGo
+    case openCommandBar, newTab, back, forward, reload, reloadIgnoringCache, find, findNext, findPrevious, pasteAndGo, capture
     case closeTab, reopenClosedTab, duplicateTab, pinTab, copyLink, copyRawURL
     case toggleSidebar, closeWindow
     case switchToSpace, newSpace, editSpace
@@ -107,7 +107,7 @@ public enum KeyCommand: String, CaseIterable, Sendable, Codable {
     public var group: Group {
         switch self {
         case .openCommandBar, .newTab, .back, .forward, .reload, .reloadIgnoringCache, .find, .findNext, .findPrevious,
-             .pasteAndGo: .browsing
+             .pasteAndGo, .capture: .browsing
         case .closeTab, .reopenClosedTab, .duplicateTab, .pinTab, .copyLink, .copyRawURL: .tabs
         case .toggleSidebar, .closeWindow: .window
         case .switchToSpace, .newSpace, .editSpace: .spaces
@@ -126,6 +126,7 @@ public enum KeyCommand: String, CaseIterable, Sendable, Codable {
         case .findNext: "Find Next"
         case .findPrevious: "Find Previous"
         case .pasteAndGo: "Paste and Go"
+        case .capture: "Capture…"
         case .closeTab: "Close Tab"
         case .reopenClosedTab: "Reopen Closed Tab"
         case .pinTab: "Pin or Unpin Tab"
@@ -156,6 +157,8 @@ public enum KeyCommand: String, CaseIterable, Sendable, Codable {
         case .findNext: .init("g", .command)
         case .findPrevious: .init("g", [.command, .shift])
         case .pasteAndGo: .init("v", [.command, .shift])
+        // Arc's. Holding ⌘⇧ and dragging over the page captures too, with no key to bind.
+        case .capture: .init("2", [.command, .shift])
         case .closeTab: .init("w", .command)
         case .reopenClosedTab: .init("t", [.command, .shift])
         case .pinTab: .init("d", .command)

@@ -1,3 +1,4 @@
+import CormorantAI
 import CormorantCore
 import CormorantLiveFolders
 import Foundation
@@ -141,9 +142,9 @@ struct LiveFolderServiceTests {
             folders = make()
         }
 
-        func make(policy: LiveFolderRefreshPolicy = .mac) -> LiveFolders {
+        func make(policy: LiveFolderRefreshPolicy = .mac, stackNamer: (any StackNamer)? = nil) -> LiveFolders {
             LiveFolders(store: store, tokens: tokens, transport: github, cacheURL: directory.appending(path: "live.json"),
-                        policy: policy, now: { [clock] in clock.now }, sleep: { _ in })
+                        policy: policy, stackNamer: stackNamer, now: { [clock] in clock.now }, sleep: { _ in })
         }
 
         func advance(_ seconds: TimeInterval) { clock.advance(seconds) }
@@ -1278,5 +1279,322 @@ extension LiveFolderServiceTests {
         await refresh.value
         #expect(!folders.isSignedIn)
         #expect(folders.login == nil)
+    }
+}
+
+/// Names stacks as told, keeping what it was asked; `gated`, each naming waits for `release()`.
+private final class FakeStackNamer: StackNamer {
+    private let state = Mutex<(names: [String?], asked: [StackNamingRequest], available: Bool, fails: Bool)>(([], [], true, false))
+    private let gate: AsyncStream<Void>?
+    private let opening: AsyncStream<Void>.Continuation?
+
+    init(gated: Bool = false) {
+        if gated {
+            let (stream, continuation) = AsyncStream<Void>.makeStream()
+            gate = stream
+            opening = continuation
+        } else {
+            gate = nil
+            opening = nil
+        }
+    }
+
+    /// What the next namings answer, in turn; past these, "Shall tools".
+    func answer(_ names: String?...) { state.withLock { $0.names += names } }
+    func setAvailable(_ available: Bool) { state.withLock { $0.available = available } }
+    func setFails(_ fails: Bool) { state.withLock { $0.fails = fails } }
+    func release() { opening?.yield() }
+    var asked: [StackNamingRequest] { state.withLock { $0.asked } }
+
+    var availability: StackNamerAvailability { state.withLock { $0.available } ? .available : .turnedOff }
+
+    func name(_ request: StackNamingRequest) async throws -> String? {
+        state.withLock { $0.asked.append(request) }
+        if let gate { for await _ in gate { break } }
+        if state.withLock({ $0.fails }) { throw CancellationError() }
+        return state.withLock { $0.names.isEmpty ? "Shall tools" : $0.names.removeFirst() }
+    }
+}
+
+extension LiveFolderServiceTests {
+    /// Stack #2 in octo/app: #8 at the bottom, #7 on it, #9 on that (not in the folder until `with9`).
+    private static let shallStack =
+        #"[{"number":2,"open":true,"base":{"ref":"main"},"pull_requests":[{"number":8,"head":{"ref":"t3/tool-workers"}},{"number":7,"head":{"ref":"t3/shall-analyses"}},{"number":9,"head":{"ref":"t3/shall-reports"}}]}]"#
+
+    private static func shallRows(top: String = "feat(shall): analyses and runs", with9: Bool = false) -> [String] {
+        [pullRequest("PR_a", title: top, number: 7),
+         pullRequest("PR_b", title: "feat: sizing and flight simulator workers", number: 8, updated: "2026-12-01T09:00:00Z")]
+            + (with9 ? [pullRequest("PR_c", title: "feat(shall): reports", number: 9, updated: "2026-12-01T11:00:00Z")] : [])
+    }
+
+    private static func stack(_ folders: LiveFolders, _ folder: LiveFolder, in store: BrowserStore) throws -> LiveFolderStack {
+        let current = try #require(store.state.liveFolder(folder.id))
+        let stacks = folders.items(current).compactMap { if case .stack(let stack) = $0 { stack } else { nil } }
+        return try #require(stacks.first)
+    }
+
+    @Test func aStackIsNamedOnceThenAgainOnlyForANewPullRequestOrAnEditedTitle() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let namer = FakeStackNamer()
+        rig.folders = rig.make(stackNamer: namer)
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        var stack = try Self.stack(rig.folders, folder, in: rig.store)
+        #expect(stack.name == "Shall tools")
+        #expect(stack.ruleName == "shall")
+        #expect(namer.asked.map { $0.pullRequests.map(\.title) } == [["feat(shall): analyses and runs", "feat: sizing and flight simulator workers"]])
+        #expect(namer.asked.first?.pullRequests.map(\.branch) == ["t3/shall-analyses", "t3/tool-workers"])
+        #expect(namer.asked.first?.base == "main")
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.map(\.id) == ["octo/app#2"])
+
+        // The same stack again: not asked.
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 1)
+
+        // #8 leaves the folder (merged an hour ago, say): the stack is one row, its name kept.
+        rig.github.answerGraphQL(answer(mine: [Self.shallRows()[0]]))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 1)
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.first?.name == "Shall tools")
+
+        // #8 back: nothing new, so no new name.
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 1)
+
+        // #7's title edited: named again.
+        namer.answer("Shall analyses")
+        rig.github.answerGraphQL(answer(mine: Self.shallRows(top: "feat(shall): analyses, runs and charts")))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 2)
+        stack = try Self.stack(rig.folders, folder, in: rig.store)
+        #expect(stack.name == "Shall analyses")
+
+        // #9 joins the folder: named again, from all three.
+        namer.answer("Shall analyses and reports")
+        rig.github.answerGraphQL(answer(mine: Self.shallRows(top: "feat(shall): analyses, runs and charts", with9: true)))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 3)
+        #expect(namer.asked.last?.pullRequests.count == 3)
+        stack = try Self.stack(rig.folders, folder, in: rig.store)
+        #expect(stack.name == "Shall analyses and reports")
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.first?.madeFrom.count == 3)
+    }
+
+    @Test func withNoModelOrNoNameTheRulesNameTheStackAndNothingIsWritten() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let namer = FakeStackNamer()
+        namer.setAvailable(false)
+        rig.folders = rig.make(stackNamer: namer)
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.isEmpty, "Apple Intelligence off, or its model not downloaded")
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "shall")
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames == [])
+
+        // Ready now, but the model has nothing worth showing (a refusal): asked once, not at every
+        // refresh. Then it fails as a busy or rate-limited model does: asked again at the next.
+        namer.setAvailable(true)
+        namer.answer(nil)
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()), answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 1)
+        namer.setFails(true)
+        rig.github.answerGraphQL(answer(mine: Self.shallRows(top: "feat(shall): runs")), answer(mine: Self.shallRows(top: "feat(shall): runs")))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 2)
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames == [])
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "shall")
+        namer.setFails(false)
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 3)
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "Shall tools")
+
+        // A title edited again, and the model gives no name for it: the name it's outgrown gives way to
+        // the rules', as on a device without the model, rather than stand until the next launch.
+        namer.answer(nil)
+        rig.github.answerGraphQL(answer(mine: Self.shallRows(top: "feat(shall): runs and charts")))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 4)
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "shall")
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.map(\.name) == ["Shall tools"], "kept for the other devices")
+    }
+
+    @Test func aNamingWaitingWhenTheChoiceChangesIsntAskedOrKept() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let namer = FakeStackNamer(gated: true)
+        rig.folders = rig.make(stackNamer: namer)
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()), answer(mine: Self.shallRows(top: "feat(shall): runs")))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.refresh(folder.id, force: true)
+        try await until { namer.asked.count == 1 }
+        #expect(rig.folders.stacksAskedToName == 2, "the second waits for the first")
+
+        // From Titles picked while the first is with the model and the second waits: neither is kept,
+        // and the second isn't asked.
+        rig.store.set(Settings.stackNames, to: .titles, at: .device)
+        namer.release()
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 1)
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames == [])
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "shall")
+    }
+
+    @Test func fromTitlesOrByNumberTheModelIsntAskedAndSwitchingBackNamesAtOnce() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let namer = FakeStackNamer()
+        rig.folders = rig.make(stackNamer: namer)
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        #expect(rig.store.resolved(Settings.stackNames).value == .appleIntelligence, "the default")
+        rig.store.set(Settings.stackNames, to: .number, at: .device)
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.isEmpty)
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "Stack #2")
+        rig.store.set(Settings.stackNames, to: .titles, at: .device)
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "shall")
+
+        // Back to Apple Intelligence (this device's choice reset to everywhere's): named now, not at the next refresh.
+        rig.store.set(Settings.stackNames, to: nil, at: .device)
+        try await until { namer.asked.count == 1 }
+        await rig.folders.stacksNamed()
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "Shall tools")
+    }
+
+    @Test func aStackNamesChoiceFromAnotherDeviceTakesEffectAtOnce() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let namer = FakeStackNamer()
+        rig.folders = rig.make(stackNamer: namer)
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.store.set(Settings.stackNames, to: .titles, at: .everywhere)
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.isEmpty)
+
+        // Everywhere's choice, changed on another device and arriving by sync: named with no refresh.
+        rig.store.set(Settings.stackNames, to: .appleIntelligence, at: .everywhere)
+        let theirs = rig.store.state.shared
+        rig.store.set(Settings.stackNames, to: .titles, at: .everywhere)
+        rig.store.applyFromSync(theirs)
+        try await until { namer.asked.count == 1 }
+        await rig.folders.stacksNamed()
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "Shall tools")
+    }
+
+    @Test func aNameAnotherDeviceMadeStandsAndOneMadeForAStackThatChangedMeanwhileIsDropped() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        let namer = FakeStackNamer(gated: true)
+        rig.folders = rig.make(stackNamer: namer)
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+
+        // The other device named it already, from both: not asked here.
+        let both = [StackName.fingerprint(number: 7, title: "feat(shall): analyses and runs"),
+                    StackName.fingerprint(number: 8, title: "feat: sizing and flight simulator workers")]
+        rig.store.setStackName(StackName(id: "octo/app#2", name: "From the Mac", madeFrom: both, namedAt: rig.clock.now),
+                               inLiveFolder: folder.id)
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.folders.stacksAskedToName == 0, "not even waiting its turn")
+        #expect(try Self.stack(rig.folders, folder, in: rig.store).name == "From the Mac")
+
+        // #7's title edited, then edited again while the model's at work: the first name is for a stack
+        // that's gone, so only the second is kept.
+        namer.answer("First", "Second")
+        rig.github.answerGraphQL(answer(mine: Self.shallRows(top: "feat(shall): runs")),
+                                 answer(mine: Self.shallRows(top: "feat(shall): runs and charts")))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.refresh(folder.id, force: true)
+        namer.release()
+        namer.release()
+        await rig.folders.stacksNamed()
+        #expect(namer.asked.count == 2)
+        let named = try #require(rig.store.state.liveFolder(folder.id)?.stackNames.first)
+        #expect(named.name == "Second")
+        #expect(Set(named.madeFrom) == [StackName.fingerprint(number: 7, title: "feat(shall): runs and charts"), both[1]])
+    }
+
+    @Test func aGoneStacksNameIsPrunedAfterACompleteAnswerOnceItsAnHourOld() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        rig.folders = rig.make(stackNamer: FakeStackNamer())
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+        rig.store.setStackName(StackName(id: "octo/app#5", name: "Elsewhere", madeFrom: [], namedAt: rig.clock.now),
+                               inLiveFolder: folder.id)
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(Set(rig.store.state.liveFolder(folder.id)?.stackNames.map(\.id) ?? []) == ["octo/app#2", "octo/app#5"],
+                "a name just made, for a stack this device's list doesn't hold yet, stays")
+
+        // An hour on, a complete answer: the name of the stack no row is in goes.
+        rig.advance(LiveFolders.stackNameGrace)
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.map(\.id) == ["octo/app#2"])
+
+        // A failed answer prunes nothing; a complete one without the stack does.
+        rig.github.answerGraphQL(.status(502, [:]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.map(\.id) == ["octo/app#2"])
+        rig.github.answerGraphQL(answer(mine: [pullRequest("PR_z", number: 40)]))
+        await rig.folders.refresh(folder.id, force: true)
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.isEmpty == true)
+    }
+
+    @Test func aNameIsntPrunedWhenItsRepositorysStacksWerentHeard() async throws {
+        let rig = try await rig()
+        defer { end(rig) }
+        rig.folders = rig.make(stackNamer: FakeStackNamer())
+        let folder = try #require(rig.store.addGitHubLiveFolder(inSpace: Space.defaultID))
+        rig.github.answerStacks("octo/app", .body(Self.shallStack))
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await rig.folders.refresh(folder.id, force: true)
+        await rig.folders.stacksNamed()
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.map(\.id) == ["octo/app#2"])
+
+        // A relaunch with no cache (signed out and in, say), an hour on, octo/app's stacks list failing:
+        // its rows have no places, which says nothing of the stack. The name stays.
+        await rig.folders.cacheWritten()
+        try FileManager.default.removeItem(at: rig.directory.appending(path: "live.json"))
+        rig.advance(LiveFolders.stackNameGrace)
+        let relaunched = rig.make(stackNamer: FakeStackNamer())
+        rig.github.answerStacks("octo/app", .status(502, [:]))
+        rig.github.answerGraphQL(answer(mine: Self.shallRows()))
+        await relaunched.refresh(folder.id, force: true)
+        #expect(rig.store.state.liveFolder(folder.id)?.stackNames.map(\.id) == ["octo/app#2"])
     }
 }

@@ -83,6 +83,20 @@ extension String: SettingValueConvertible {
     public var setting: SettingValue { .string(self) }
 }
 
+/// What a live folder's stacks are called: by Apple's on-device model (`StackName`, the same on every
+/// device; where none's made yet, or this device has no model, as from titles), from what their pull
+/// requests' titles or branches share, or by number ("Stack #677").
+public enum StackNaming: String, CaseIterable, Sendable, SettingValueConvertible {
+    case appleIntelligence, titles, number
+
+    public init?(setting: SettingValue) {
+        guard case .string(let value) = setting, let naming = StackNaming(rawValue: value) else { return nil }
+        self = naming
+    }
+
+    public var setting: SettingValue { .string(rawValue) }
+}
+
 /// A setting: its stored name, its default, and the levels it can be set at.
 public struct SettingKey<Value: SettingValueConvertible>: Sendable {
     public let name: String
@@ -188,6 +202,9 @@ extension BrowserState {
 public enum Settings {
     /// GitHub's live folders: shown and refreshed, or not (the folder and its filters stay either way).
     public static let gitHubLiveFolders = SettingKey("liveFolders.gitHub", default: true, levels: [.everywhere, .device])
+    /// What a live folder's stacks are called (`StackNaming`).
+    public static let stackNames = SettingKey("liveFolders.stackNames", default: StackNaming.appleIntelligence,
+                                              levels: [.everywhere, .device])
     /// A pull request opens in GitHub's app when it's installed (iPhone), instead of in a tab.
     public static let opensPullRequestsInGitHubApp = SettingKey(
         "liveFolders.gitHub.opensInApp", default: true, levels: [.everywhere, .device])

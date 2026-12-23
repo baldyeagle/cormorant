@@ -132,7 +132,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         if let demo = MacLiveFolderDemo.liveFolders(store: store) { return demo }
         #endif
-        return LiveFolders(store: store, policy: .mac)
+        // Stacks named by Apple's on-device model where it's there (`StackNamer`).
+        return LiveFolders(store: store, policy: .mac, stackNamer: LiveFolders.onDeviceStackNamer)
     }
 
     func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {

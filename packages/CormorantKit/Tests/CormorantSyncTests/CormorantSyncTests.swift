@@ -674,6 +674,29 @@ private extension Dictionary {
         #expect(mac.shared.liveFolders.first?.hidden.map(\.id) == ["new"])
         #expect(phone.shared == mac.shared)
     }
+
+    @Test func twoDevicesNamingTwoStacksAtOnceKeepBothNames() {
+        var phone = Device(), mac = Device(), cloud = Cloud()
+        func name(_ id: String, _ name: String) -> StackName {
+            StackName(id: id, name: name, madeFrom: ["x"], namedAt: .distantPast)
+        }
+        var folder: LiveFolder!
+        mac.change {
+            folder = $0.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)
+            $0.setStackName(name("o/r#1", "Old"), inLiveFolder: folder.id)
+        }
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+
+        phone.change { $0.setStackName(name("o/r#2", "Parser rework"), inLiveFolder: folder.id) }
+        mac.change { $0.setStackName(name("o/r#1", "Sign-in sessions"), inLiveFolder: folder.id) }
+        phone.sync(with: &cloud)
+        mac.sync(with: &cloud)
+        phone.sync(with: &cloud)
+
+        #expect(Set(mac.shared.liveFolders.first?.stackNames.map(\.name) ?? []) == ["Sign-in sessions", "Parser rework"])
+        #expect(phone.shared == mac.shared)
+    }
 }
 
 @Suite struct SyncUpgradeTests {

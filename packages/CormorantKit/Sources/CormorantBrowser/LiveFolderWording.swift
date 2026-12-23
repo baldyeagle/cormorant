@@ -1,3 +1,4 @@
+import CormorantAI
 import CormorantCore
 import CormorantLiveFolders
 import Foundation
@@ -266,6 +267,53 @@ public nonisolated enum LiveFolderWording {
         case .profile: "Set for the \(name ?? "profile") profile."
         case .space: "Set for the \(name ?? "Space") Space."
         }
+    }
+
+    // MARK: Stack names
+
+    /// A Stack Names choice, as Settings lists it.
+    public static func stackNamingTitle(_ naming: StackNaming) -> String {
+        switch naming {
+        case .appleIntelligence: "Apple Intelligence"
+        case .titles: "From Titles"
+        case .number: "Stack Number"
+        }
+    }
+
+    /// A choice's example, under it in the list.
+    public static func stackNamingExample(_ naming: StackNaming) -> String {
+        switch naming {
+        case .appleIntelligence: "Like \u{201C}Dependency updates\u{201D}"
+        case .titles: "Like \u{201C}flight-dynamics-model\u{201D}"
+        case .number: "Like \u{201C}Stack #677\u{201D}"
+        }
+    }
+
+    /// What the choice does, whatever level it's set at, and why this device can't name stacks when
+    /// that matters: for Apple Intelligence, or for why it isn't offered (`stackNamingChoices`).
+    public static func stackNamingExplanation(_ naming: StackNaming, device: String,
+                                              availability: StackNamerAvailability) -> String {
+        let what = switch naming {
+        case .appleIntelligence: "Named by Apple Intelligence, the same on every device."
+        case .titles: "The scope or branch folder a stack\u{2019}s pull requests share."
+        case .number: "Each stack by its number on GitHub."
+        }
+        let why: String? = switch availability {
+        case .available: nil
+        case .turnedOff: "Apple Intelligence is off on this \(device)"
+        case .notEligible: "This \(device) can\u{2019}t run Apple Intelligence"
+        case .notReady: "Apple Intelligence is still getting ready on this \(device)"
+        }
+        guard let why else { return what }
+        return naming == .appleIntelligence
+            ? "\(what) \(why), so it shows names your other devices made, and the rest from titles."
+            : "\(what) \(why)."
+    }
+
+    /// The choices Settings offers: Apple Intelligence only where this device has it, or where it's
+    /// what applies (set everywhere from another device).
+    public static func stackNamingChoices(canName: Bool, current: StackNaming) -> [StackNaming] {
+        StackNaming.allCases.filter { $0 != .appleIntelligence || canName || current == .appleIntelligence }
     }
 
     // MARK: Helpers

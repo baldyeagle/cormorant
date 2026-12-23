@@ -1,7 +1,14 @@
+import CormorantAI
+import CormorantCore
 import CormorantLiveFolders
 import Foundation
 import Testing
 @testable import CormorantBrowser
+
+private extension LiveFolderItem {
+    /// The folder's items, its stacks named from their titles.
+    static func items(_ rows: [GitHubPullRequest]) -> [LiveFolderItem] { items(rows, names: [], naming: .titles) }
+}
 
 /// A live folder's stacks drawn as groups (`LiveFolderItem.items`, `LiveFolderStack`).
 struct LiveFolderStacksTests {
@@ -109,19 +116,86 @@ struct LiveFolderStacksTests {
 
     @Test func aStackIsNamedByItsTitlesThenItsBranchesThenItsNumber() {
         let name = { (titles: [String], branches: [String?]) in
-            LiveFolderStack.naming(titles: titles, branches: branches, number: 83)
+            LiveFolderStack.naming(titles: titles, branches: branches, authors: ["baldyeagle"], number: 83)
         }
         #expect(name(["feat(ui): a", "fix(ui)!: b"], ["x", "y"]) == ("ui", true))
         #expect(name(["Fix (iOS): a", "feat(iOS): b"], ["x", "y"]) == ("iOS", true))
         #expect(name(["Live folders: a", "Live folders: b"], [nil, nil]) == ("Live folders", true))
-        // Different scopes, or a bare type, name nothing: the branches do, untrimmed.
+        // Half or more with a scope, and none disagreeing, is enough: a bare type doesn't contradict it.
+        #expect(name(["feat(shall): analyses and runs", "feat: sizing and flight simulator workers"],
+                     ["t3/shall-analyses", "t3/tool-workers"]) == ("shall", true))
+        #expect(name(["feat(ui): a", "fix: b", "fix: c"], ["x", "y", "z"]) == ("Stack #83", false))
+        // A colon in a sentence isn't a scope: it names a stack only if every title has the same one.
+        #expect(name(["Fix crash when the URL has scheme: data", "Add tests"], ["x", "y"]) == ("Stack #83", false))
+        #expect(name(["Mac: a", "fix(ui): b"], ["x", "y"]) == ("Stack #83", false), "a free prefix disagrees")
+        // Different scopes, or only bare types, name nothing: the branches do, untrimmed.
         #expect(name(["feat(ui): a", "feat(api): b"], ["fdm/1", "fdm/2"]) == ("fdm", false))
         #expect(name(["fix: a", "fix: b"], ["fdm/1", "fdm/2"]) == ("fdm", false))
+        // Past the folders that say who made a branch or what kind it is.
+        #expect(name(["a", "b"], ["t3/shall-analyses", "t3/tool-workers"]) == ("Stack #83", false))
+        #expect(name(["a", "b"], ["t3/fdm/1", "claude/fdm/2"]) == ("fdm", false))
+        #expect(name(["a", "b"], ["feature/fdm/1", "BaldYeagle/fdm/2"]) == ("fdm", false))
+        #expect(name(["a", "b"], ["feature/x", "feature/y"]) == ("Stack #83", false))
         #expect(name(["a", "b"], ["fdm/1", "main-2"]) == ("Stack #83", false))
         #expect(name(["a", "b"], ["fdm/1", nil]) == ("Stack #83", false))
-        #expect(LiveFolderStack.trimmed("refactor(flight-dynamics-model): JSBSim") == "JSBSim")
-        #expect(LiveFolderStack.trimmed("Bump astro: 7.0.3") == "7.0.3")
-        #expect(LiveFolderStack.trimmed("no prefix") == "no prefix")
+        #expect(LiveFolderStack.trimmed("refactor(flight-dynamics-model): JSBSim", naming: "flight-dynamics-model") == "JSBSim")
+        #expect(LiveFolderStack.trimmed("Bump astro: 7.0.3", naming: "Bump astro") == "7.0.3")
+        #expect(LiveFolderStack.trimmed("feat: sizing", naming: "shall") == "feat: sizing", "a title the name isn't from stays whole")
+        #expect(LiveFolderStack.trimmed("no prefix", naming: "shall") == "no prefix")
+    }
+
+    @Test func eachStackNamesChoiceNamesItsWayAndTitlesLoseOnlyWhatTheHeaderSays() throws {
+        let made = try Self.stack(LiveFolderItem.items(Self.rows, names: [], naming: .titles)).fingerprints
+        let named = StackName(id: "vialumi/vialumi#659", name: "Flight model", madeFrom: made, namedAt: Self.now)
+        let other = StackName(id: "vialumi/vialumi#1", name: "Another", madeFrom: [], namedAt: Self.now)
+        let names = [other, named]
+        let model = try Self.stack(LiveFolderItem.items(Self.rows, names: names, naming: .appleIntelligence))
+        #expect(model.name == "Flight model")
+        #expect(model.ruleName == "flight-dynamics-model")
+        #expect(model.nameID == "vialumi/vialumi#659")
+        #expect(Self.titles(model).first == "#658 refactor(flight-dynamics-model): JSBSim-derived files quarantined as a test-only oracle",
+                "the header doesn't say the scope, so the titles keep it")
+        #expect(LiveFolderWording.stackSubtitle(model) == "Stack #659 in vialumi/vialumi")
+        #expect(model.namingRequest.pullRequests.map(\.branch) == ["fdm/cr-4-oracle", "fdm/cr-3-data", "fdm/cr-2-aero", "fdm/cr-1-score"])
+        #expect(model.fingerprints.count == 4)
+
+        // Apple Intelligence with no name made yet: the rules' name, as From Titles.
+        let unnamed = try Self.stack(LiveFolderItem.items(Self.rows, names: [other], naming: .appleIntelligence))
+        #expect(unnamed.name == "flight-dynamics-model")
+        #expect(Self.titles(unnamed).first == "#658 JSBSim-derived files quarantined as a test-only oracle")
+
+        let titles = try Self.stack(LiveFolderItem.items(Self.rows, names: names, naming: .titles))
+        #expect(titles.name == "flight-dynamics-model", "a model's name is only for Apple Intelligence")
+        #expect(Self.titles(titles).first == "#658 JSBSim-derived files quarantined as a test-only oracle")
+
+        // A name the stack has outgrown (made before one of its pull requests): it stands where this
+        // device will rename it, and gives way to the rules' where nothing would.
+        let outgrown = StackName(id: named.id, name: "Flight model", madeFrom: Array(made.dropFirst()), namedAt: Self.now)
+        #expect(try Self.stack(LiveFolderItem.items(Self.rows, names: [outgrown], naming: .appleIntelligence) { _, _ in true }).name
+            == "Flight model")
+        #expect(try Self.stack(LiveFolderItem.items(Self.rows, names: [outgrown], naming: .appleIntelligence)).name
+            == "flight-dynamics-model")
+
+        let number = try Self.stack(LiveFolderItem.items(Self.rows, names: names, naming: .number))
+        #expect(number.name == "Stack #659")
+        #expect(LiveFolderWording.stackSubtitle(number) == "vialumi/vialumi")
+        #expect(Self.titles(number).first == "#658 refactor(flight-dynamics-model): JSBSim-derived files quarantined as a test-only oracle")
+    }
+
+    @Test func settingsOffersAppleIntelligenceOnlyWhereItsThereOrWhatApplies() {
+        #expect(LiveFolderWording.stackNamingChoices(canName: true, current: .titles) == [.appleIntelligence, .titles, .number])
+        #expect(LiveFolderWording.stackNamingChoices(canName: false, current: .titles) == [.titles, .number])
+        #expect(LiveFolderWording.stackNamingChoices(canName: false, current: .appleIntelligence) == [.appleIntelligence, .titles, .number],
+                "set everywhere from a device that has it: still shown, and checked")
+        // Said alike at every level, and why this device can't name them, when it can't.
+        #expect(LiveFolderWording.stackNamingExplanation(.appleIntelligence, device: "iPhone", availability: .available)
+            == "Named by Apple Intelligence, the same on every device.")
+        #expect(LiveFolderWording.stackNamingExplanation(.appleIntelligence, device: "iPhone", availability: .turnedOff)
+            == "Named by Apple Intelligence, the same on every device. Apple Intelligence is off on this iPhone, so it shows names your other devices made, and the rest from titles.")
+        #expect(LiveFolderWording.stackNamingExplanation(.titles, device: "Mac", availability: .notEligible)
+            == "The scope or branch folder a stack\u{2019}s pull requests share. This Mac can\u{2019}t run Apple Intelligence.")
+        #expect(LiveFolderWording.stackNamingExplanation(.number, device: "Mac", availability: .notReady)
+            .hasSuffix("Apple Intelligence is still getting ready on this Mac."))
     }
 
     @Test func aStackNamedByItsNumberSaysOnlyItsRepositoryUnderneath() throws {

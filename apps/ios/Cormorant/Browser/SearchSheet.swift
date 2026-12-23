@@ -847,7 +847,7 @@ private struct OpenLiveFolder: View {
                     .accessibilityIdentifier("LiveFolderSignIn")
             } else {
                 let rows = liveFolders.rows(folder)
-                ForEach(LiveFolderItem.items(rows)) { item in
+                ForEach(liveFolders.items(folder)) { item in
                     switch item {
                     case .pullRequest(let pullRequest):
                         PullRequestRow(pullRequest: pullRequest, folder: folder, onOpen: { onOpen(pullRequest) },

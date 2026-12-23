@@ -1,3 +1,4 @@
+import CormorantAI
 import CormorantCore
 import CormorantLiveFolders
 import CormorantSync
@@ -179,12 +180,26 @@ public final class LiveFolders {
     @ObservationIgnored private var goneSince: [UUID: [String: Date]] = [:]
     /// Gone rows' tabs seen kept (`Tab.keptInLiveFolder`) here, since launch.
     @ObservationIgnored private var keptSeen = Set<UUID>()
+    /// Names stacks with a model (`nameStacks`); nil: the rules name them all.
+    @ObservationIgnored private let stackNamer: (any StackNamer)?
+    /// Stacks asked to be named here, each with what it was asked from: in hand, named, or failed.
+    /// Each is asked once a launch, so one the model refuses isn't asked again at every refresh.
+    @ObservationIgnored private var namingAsked = Set<String>()
+    /// Of those, the ones the model gave no name (`namingAsked`'s keys): such a stack's outgrown name
+    /// gives way to the rules', as on a device without the model, since nothing here will rename it.
+    private var namingRefused = Set<String>()
+    /// The last naming asked for: each waits for the one before, so the model names one at a time.
+    @ObservationIgnored private var naming: Task<Void, Never>?
 
     /// Below this many points left, refreshing waits for the allowance to reset.
     static let reserve = 500
 
     /// How long a merged pull request stays in its folder, marked merged, before it leaves.
     public static let mergedRowLifetime: TimeInterval = 60 * 60
+    /// A stack's name isn't pruned (`pruneStackNames`) for this long after it's made: another device's
+    /// list may hold the stack before this one's does.
+    public static let stackNameGrace: TimeInterval = 60 * 60
+
     /// How long a row has to have been gone (missed by complete answers, or hidden) before its tab
     /// closes: long enough for a search's miss to be found again, a filter turned back on, and the
     /// device the tab is in front on to have kept it.
@@ -195,9 +210,11 @@ public final class LiveFolders {
 
     public init(store: BrowserStore, tokens: any GitHubTokenStore = KeychainGitHubTokenStore(),
                 transport: any HTTPTransport = URLSessionTransport(), cacheURL: URL? = LiveFolders.defaultCacheURL,
-                policy: LiveFolderRefreshPolicy, now: @escaping @Sendable () -> Date = { .now },
+                policy: LiveFolderRefreshPolicy, stackNamer: (any StackNamer)? = nil,
+                now: @escaping @Sendable () -> Date = { .now },
                 sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.store = store
+        self.stackNamer = stackNamer
         self.tokens = tokens
         client = GitHubClient(transport: transport, now: now)
         deviceFlow = GitHubDeviceFlow(clientID: GitHubApp.clientID, transport: transport, sleep: sleep)
@@ -209,7 +226,11 @@ public final class LiveFolders {
         if (try? tokens.token()) == nil { login = nil } else if login == nil { login = "" }
         store.tabsShownAsLiveFolderRows = { [weak self] in self?.tabsShownAsRows ?? [] }
         watchForNewFolders()
+        watchStackNaming()
     }
+
+    /// Apple's on-device model, to name stacks with (`stackNamer`).
+    public static var onDeviceStackNamer: any StackNamer { OnDeviceStackNamer() }
 
     public static var defaultCacheURL: URL? {
         URL.applicationSupportDirectory.appending(path: "LiveFolders/cache.json")
@@ -241,7 +262,7 @@ public final class LiveFolders {
 
     /// The items a tab can be the row's for among `rows`: each pull request, and each stack's group.
     static func itemIDs(_ rows: [GitHubPullRequest]) -> Set<String> {
-        Set(LiveFolderItem.items(rows).flatMap { item in
+        Set(LiveFolderItem.items(rows, names: [], naming: .titles).flatMap { item in
             switch item {
             case .pullRequest(let pullRequest): [pullRequest.id]
             case .stack(let stack): [stack.id] + stack.pullRequests.map(\.id)
@@ -250,7 +271,25 @@ public final class LiveFolders {
     }
 
     /// What the folder lists: its rows, with stacks drawn as groups (`LiveFolderItem.items`).
-    public func items(_ folder: LiveFolder) -> [LiveFolderItem] { LiveFolderItem.items(rows(folder)) }
+    public func items(_ folder: LiveFolder) -> [LiveFolderItem] {
+        let canName = canNameStacks
+        let refused = namingRefused
+        return LiveFolderItem.items(rows(folder), names: folder.stackNames, naming: stackNaming(folder)) { nameID, fingerprints in
+            canName && !refused.contains(Self.namingKey(folder.id, nameID, fingerprints))
+        }
+    }
+
+    /// What the folder's stacks are called here (Settings' Stack Names, at its levels).
+    public func stackNaming(_ folder: LiveFolder) -> StackNaming {
+        store.resolved(Settings.stackNames, inSpace: folder.spaceID).value
+    }
+
+    /// Whether this device can name stacks with Apple Intelligence now, and if not, why. No namer (a
+    /// demo, a test): as a device that can't.
+    public var stackNamingAvailability: StackNamerAvailability { stackNamer?.availability ?? .notEligible }
+
+    /// Whether this device can name stacks with Apple Intelligence now (it's on, its model ready).
+    public var canNameStacks: Bool { stackNamingAvailability == .available }
 
     /// The pull requests the folder shows: the last good list, less the hidden ones and those merged
     /// over `mergedRowLifetime` ago; and, as they last looked, those gone from it whose tab is open.
@@ -690,12 +729,14 @@ public final class LiveFolders {
             completeForGoneRows = complete || filters.searches.isEmpty
                 || (status.incomplete.isEmpty && results.skipped == 0 && leftOutSingleSignOnBefore)
             pruneHidden(folderID, found: status.pullRequests, complete: complete)
+            pruneStackNames(folderID, found: status.pullRequests, complete: complete, since: now)
         }
         statuses[folderID] = status
         if answer != nil {
             // A folder with no filters holds nothing: every row is gone, as surely as a complete answer says.
             noteGoneRows(current, before: listBefore, complete: completeForGoneRows)
             settleTabs(folderID)
+            nameStacks(folderID)
         }
         if let results = answer, let lookups {
             unanswerable.formUnion(Set(lookups).subtracting(results.lookedUp))
@@ -827,6 +868,99 @@ public final class LiveFolders {
         if complete { missing[folderID] = missedNow }
     }
 
+    // MARK: Stacks' names
+
+    /// Whether this device names the folder's stacks now.
+    private func namesStacks(_ folderID: UUID) -> Bool {
+        guard let namer = stackNamer, let folder = store.state.liveFolder(folderID) else { return false }
+        return isEnabled(folder) && isSignedIn && stackNaming(folder) == .appleIntelligence && namer.isAvailable
+    }
+
+    /// `namingAsked`'s and `namingRefused`'s key for a stack as it is.
+    private static func namingKey(_ folderID: UUID, _ nameID: String, _ fingerprints: [String]) -> String {
+        "\(folderID.uuidString)|\(nameID)|\(fingerprints.sorted().joined(separator: ","))"
+    }
+
+    /// Asks the model to name each of the folder's stacks that wants a name: one with none, or showing
+    /// a pull request its name wasn't made from (`StackName.isOutdated`). Not with no model, or one not
+    /// ready: the synced name, else the rules', stands, and this device writes none.
+    private func nameStacks(_ folderID: UUID) {
+        guard namesStacks(folderID), let namer = stackNamer, let folder = store.state.liveFolder(folderID) else { return }
+        for case .stack(let stack) in items(folder) {
+            let fingerprints = stack.fingerprints
+            if let named = folder.stackNames.first(where: { $0.id == stack.nameID }), !named.isOutdated(by: fingerprints) {
+                continue
+            }
+            let asked = Self.namingKey(folderID, stack.nameID, fingerprints)
+            guard namingAsked.insert(asked).inserted else { continue }
+            let request = stack.namingRequest
+            let nameID = stack.nameID
+            let previous = naming
+            naming = Task { [weak self] in
+                await previous?.value
+                // Changed while it waited its turn (From Titles picked, GitHub off, signed out): not asked.
+                guard self?.namesStacks(folderID) == true else {
+                    self?.namingAsked.remove(asked)
+                    return
+                }
+                let name: String?
+                do {
+                    name = try await namer.name(request)
+                } catch {
+                    // It may pass (busy, rate-limited, sent to the background): asked again next refresh.
+                    Logger.app.notice("Naming a stack: \(String(describing: error), privacy: .public)")
+                    self?.namingAsked.remove(asked)
+                    return
+                }
+                guard let name else {
+                    self?.namingRefused.insert(asked)
+                    return
+                }
+                self?.keep(name, forStack: nameID, madeFrom: fingerprints, inLiveFolder: folderID)
+            }
+        }
+    }
+
+    /// Gives the stack the name the model made, if the stack shows nothing the name wasn't made from
+    /// (else its next refresh asks again: one that only lost a pull request meanwhile is still named)
+    /// and no other device has named it since.
+    private func keep(_ name: String, forStack nameID: String, madeFrom fingerprints: [String], inLiveFolder folderID: UUID) {
+        // Changed while the model was at work: the name isn't wanted, here or on other devices.
+        guard namesStacks(folderID), let folder = store.state.liveFolder(folderID) else { return }
+        let stack = items(folder).lazy.compactMap { item -> LiveFolderStack? in
+            if case .stack(let stack) = item, stack.nameID == nameID { stack } else { nil }
+        }.first
+        let made = StackName(id: nameID, name: name, madeFrom: fingerprints.sorted(), namedAt: now())
+        guard let stack, !made.isOutdated(by: stack.fingerprints) else { return }
+        if let named = folder.stackNames.first(where: { $0.id == nameID }), !named.isOutdated(by: stack.fingerprints) { return }
+        store.setStackName(made, inLiveFolder: folderID)
+    }
+
+    /// After a complete answer: drops the names of stacks none of the folder's pull requests is in any
+    /// more, but for one named in the last `stackNameGrace`, and one in a repository with pull requests
+    /// in the folder whose stacks this refresh (begun `since`) didn't hear: a row there with no stack may
+    /// only be one whose place isn't known (its list failed, or waits its turn, or none was asked).
+    private func pruneStackNames(_ folderID: UUID, found: [GitHubPullRequest], complete: Bool, since: Date) {
+        guard complete else { return }
+        let stacks = Set(found.compactMap { pullRequest in
+            pullRequest.stack?.number.map { StackName.id(repository: pullRequest.repository, number: $0) }
+        })
+        let unheard = Set(found.map(\.repository).filter { repository in
+            stacksKnown[repository].map { since.timeIntervalSince($0.at) > Self.stacksFreshFor } ?? true
+        })
+        let now = now()
+        store.pruneStackNames(inLiveFolder: folderID) { name in
+            stacks.contains(name.id) || now.timeIntervalSince(name.namedAt) < Self.stackNameGrace
+                || unheard.contains(name.repository)
+        }
+    }
+
+    /// Waits for the namings asked for so far (tests).
+    func stacksNamed() async { await naming?.value }
+
+    /// How many stacks have been asked to be named, in hand or done (tests).
+    var stacksAskedToName: Int { namingAsked.count }
+
     /// Sleeps until the next refresh is due, then starts it apart from the timer, so restarting the
     /// timer (a folder coming on screen, the app going inactive) never cancels a request under way.
     private func restartTimer() {
@@ -844,6 +978,24 @@ public final class LiveFolders {
             Task { [weak self] in
                 for id in shown { await self?.refresh(id, force: true) }
                 self?.restartTimer()
+            }
+        }
+    }
+
+    /// A folder whose Stack Names comes to be Apple Intelligence (picked, Reset, or from another device)
+    /// has its stacks named then, not at its next refresh. Not watched with no model to name them.
+    private func watchStackNaming() {
+        guard stackNamer != nil else { return }
+        let wereNamed = Set(store.state.liveFolders.filter { stackNaming($0) == .appleIntelligence }.map(\.id))
+        withObservationTracking {
+            for folder in store.state.liveFolders { _ = stackNaming(folder) }
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                for folder in store.state.liveFolders where !wereNamed.contains(folder.id) && stackNaming(folder) == .appleIntelligence {
+                    nameStacks(folder.id)
+                }
+                watchStackNaming()
             }
         }
     }

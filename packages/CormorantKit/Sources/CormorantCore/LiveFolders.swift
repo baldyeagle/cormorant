@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Live folders
@@ -32,9 +33,12 @@ public struct LiveFolder: Identifiable, Hashable, Codable, Sendable {
     public let createdAt: Date
     /// The tab or folder of the pinned list it shows just after; nil (or one no longer there): first.
     public var pinnedAfter: UUID?
+    /// Names a device made for its stacks (`StackName`), synced so every device shows the same one.
+    public var stackNames: [StackName]
 
     public init(id: UUID = UUID(), spaceID: UUID, name: String, icon: String? = nil, source: LiveFolderSource,
-                hidden: [HiddenPullRequest] = [], createdAt: Date = .now, pinnedAfter: UUID? = nil) {
+                hidden: [HiddenPullRequest] = [], createdAt: Date = .now, pinnedAfter: UUID? = nil,
+                stackNames: [StackName] = []) {
         self.id = id
         self.spaceID = spaceID
         self.name = name
@@ -43,6 +47,7 @@ public struct LiveFolder: Identifiable, Hashable, Codable, Sendable {
         self.hidden = hidden
         self.createdAt = createdAt
         self.pinnedAfter = pinnedAfter
+        self.stackNames = stackNames
     }
 
     public static let defaultGitHubName = "Pull Requests"
@@ -58,7 +63,9 @@ public struct LiveFolder: Identifiable, Hashable, Codable, Sendable {
             // Hides this build can't read cost the hides, not the folder.
             hidden: (try? container.decodeIfPresent([HiddenPullRequest].self, forKey: .hidden)) ?? [],
             createdAt: try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? .distantPast,
-            pinnedAfter: try? container.decodeIfPresent(UUID.self, forKey: .pinnedAfter)
+            pinnedAfter: try? container.decodeIfPresent(UUID.self, forKey: .pinnedAfter),
+            // Names this build can't read cost the names (the rules name those stacks), not the folder.
+            stackNames: (try? container.decodeIfPresent([StackName].self, forKey: .stackNames)) ?? []
         )
     }
 }
@@ -94,6 +101,44 @@ public struct HiddenPullRequest: Hashable, Codable, Sendable {
         if let lastReviewAt, lastReviewAt > (self.lastReviewAt ?? .distantPast) { return false }
         if isWaitingOnMyReview, !wasWaitingOnMyReview { return false }
         return true
+    }
+}
+
+/// A stack's name, made by a device's on-device model from the stack's pull requests, and synced with
+/// its live folder. It stands until the stack shows a pull request it wasn't made from: one new to the
+/// stack, or one whose title has changed. One that leaves (merged, closed, gone from the folder) changes
+/// nothing, so the name doesn't move when a stack shrinks.
+public struct StackName: Hashable, Codable, Sendable {
+    /// The stack's repository and number ("vialumi/vialumi#677").
+    public var id: String
+    public var name: String
+    /// What it was made from: a fingerprint (`fingerprint(number:title:)`) of each pull request it saw.
+    public var madeFrom: [String]
+    public var namedAt: Date
+
+    public init(id: String, name: String, madeFrom: [String], namedAt: Date) {
+        self.id = id
+        self.name = name
+        self.madeFrom = madeFrom
+        self.namedAt = namedAt
+    }
+
+    public static func id(repository: String, number: Int) -> String { "\(repository)#\(number)" }
+
+    /// The stack's repository ("vialumi/vialumi"), from `id`.
+    public var repository: String { id.lastIndex(of: "#").map { String(id[..<$0]) } ?? id }
+
+    /// A pull request as a name sees it: its number and title, hashed (the name needs only to know
+    /// whether it's seen one, and the record stays small).
+    public static func fingerprint(number: Int, title: String) -> String {
+        let digest = SHA256.hash(data: Data("\(number)\n\(title)".utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Whether a stack showing these pull requests (`fingerprint(number:title:)`) has one this name
+    /// wasn't made from, and so wants a new name.
+    public func isOutdated(by fingerprints: some Sequence<String>) -> Bool {
+        !Set(fingerprints).isSubset(of: madeFrom)
     }
 }
 
@@ -179,6 +224,20 @@ extension BrowserState {
 
     public mutating func unhide(_ pullRequestID: String, inLiveFolder id: UUID) {
         updateLiveFolder(id) { $0.hidden.removeAll { $0.id == pullRequestID } }
+    }
+
+    /// Gives a stack of the folder its name (again: it replaces the one it had).
+    public mutating func setStackName(_ name: StackName, inLiveFolder id: UUID) {
+        updateLiveFolder(id) { folder in
+            folder.stackNames.removeAll { $0.id == name.id }
+            folder.stackNames.append(name)
+        }
+    }
+
+    /// Drops the folder's stack names that `keep` says no.
+    public mutating func pruneStackNames(inLiveFolder id: UUID, keep: (StackName) -> Bool) {
+        guard let folder = liveFolder(id), !folder.stackNames.allSatisfy(keep) else { return }
+        updateLiveFolder(id) { $0.stackNames.removeAll { !keep($0) } }
     }
 
     /// Drops hides that no longer hide anything: those past their time, and those for pull requests a

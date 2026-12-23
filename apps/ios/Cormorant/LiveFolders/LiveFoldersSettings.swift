@@ -56,6 +56,7 @@ struct LiveFoldersSettings: View {
                     Text("Open in the GitHub app")
                 }
                 .accessibilityIdentifier("OpensInGitHubAppToggle")
+                StackNamesLink(level: level)
                 NavigationLink {
                     GitHubAccountSettings()
                 } label: {
@@ -267,6 +268,104 @@ private struct SetHereBackground: View {
                     .padding(.vertical, 11)
             }
             .accessibilityHidden(true)
+    }
+}
+
+// MARK: Stack names
+
+/// Settings › Live Folders' Stack Names row: what applies at the page's level, with the cyan edge when
+/// it's set there; dimmed at a level it can't be set at.
+private struct StackNamesLink: View {
+    @Environment(BrowserStore.self) private var store
+    let level: SettingLevel
+
+    var body: some View {
+        let key = Settings.stackNames
+        let layers = store.state.settingLayers(at: level, device: store.settings.deviceSettings)
+        let canSet = key.canBeSet(at: level)
+        let setHere = canSet && layers.isSet(key, at: level)
+            ? LiveFolderWording.setHere(level, device: "iPhone", name: level.name(in: store.state)) : nil
+        NavigationLink {
+            StackNamesSettings(level: level)
+        } label: {
+            LabeledContent {
+                Text(LiveFolderWording.stackNamingTitle(layers.resolve(key).value))
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Stack Names")
+                    if let setHere {
+                        Text(setHere)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .disabled(!canSet)
+        .listRowBackground(setHere != nil ? SetHereBackground() : nil)
+        .accessibilityIdentifier("StackNamesLink")
+    }
+}
+
+/// Settings › Live Folders › Stack Names: the choices at the page's level, each with an example, the
+/// one that applies checked; what it does below, and Reset when it's set at this level.
+private struct StackNamesSettings: View {
+    @Environment(BrowserStore.self) private var store
+    @Environment(LiveFolders.self) private var liveFolders
+    let level: SettingLevel
+
+    var body: some View {
+        let key = Settings.stackNames
+        let layers = store.state.settingLayers(at: level, device: store.settings.deviceSettings)
+        let current = layers.resolve(key).value
+        let availability = liveFolders.stackNamingAvailability
+        let canName = liveFolders.canNameStacks
+        Form {
+            Section {
+                ForEach(LiveFolderWording.stackNamingChoices(canName: canName, current: current), id: \.self) { naming in
+                    Button {
+                        // The one that already applies isn't set again: that would pin it at this level.
+                        if naming != current { store.set(key, to: naming, at: level) }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                // The label colours, not `.primary`: in a button's label that's the tint.
+                                Text(LiveFolderWording.stackNamingTitle(naming))
+                                    .foregroundStyle(Color(.label))
+                                Text(LiveFolderWording.stackNamingExample(naming))
+                                    .font(.footnote)
+                                    .foregroundStyle(Color(.secondaryLabel))
+                            }
+                            Spacer()
+                            if naming == current {
+                                Image(systemName: "checkmark")
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(Color(.brandCyan))
+                                    .accessibilityHidden(true)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .accessibilityAddTraits(naming == current ? .isSelected : [])
+                    .accessibilityIdentifier("StackNaming-\(naming.rawValue)")
+                }
+            } footer: {
+                Text(LiveFolderWording.stackNamingExplanation(current, device: "iPhone", availability: availability))
+            }
+            if layers.isSet(key, at: level) {
+                Section {
+                    Button("Reset") { store.set(key, to: nil, at: level) }
+                        .accessibilityIdentifier("ResetSetting")
+                } footer: {
+                    let below = LiveFolderWording.stackNamingTitle(layers.resolve(key, below: level).value)
+                    Text(LiveFolderWording.setHere(level, device: "iPhone", name: level.name(in: store.state))
+                         + " Reset goes back to \(below).")
+                }
+            }
+        }
+        .navigationTitle("Stack Names")
+        .navigationSubtitle(level.name(in: store.state))
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

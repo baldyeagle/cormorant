@@ -132,6 +132,52 @@ import Testing
         #expect(state.liveFolder(folder.id)?.hidden.isEmpty == true)
     }
 
+    @Test func aStacksNameIsOutdatedOnlyByAPullRequestItWasntMadeFrom() {
+        let a = StackName.fingerprint(number: 675, title: "feat: sizing and flight simulator workers")
+        let b = StackName.fingerprint(number: 676, title: "feat(shall): analyses and runs")
+        #expect(a == StackName.fingerprint(number: 675, title: "feat: sizing and flight simulator workers"), "the same every launch")
+        #expect(a.count == 16)
+        let name = StackName(id: StackName.id(repository: "vialumi/vialumi", number: 677), name: "Shall tools",
+                             madeFrom: [a, b], namedAt: t0)
+        #expect(name.id == "vialumi/vialumi#677")
+        #expect(!name.isOutdated(by: [a, b]))
+        #expect(!name.isOutdated(by: [b]), "one merged and gone from the folder")
+        #expect(!name.isOutdated(by: []))
+        #expect(name.isOutdated(by: [a, b, StackName.fingerprint(number: 678, title: "feat(shall): reports")]), "a new one")
+        #expect(name.isOutdated(by: [a, StackName.fingerprint(number: 676, title: "feat(shall): analyses, runs and reports")]),
+                "a title edited")
+    }
+
+    @Test func namingAStackAgainReplacesItsNameAndPruningDropsOnlyWhatItSays() {
+        var state = BrowserState()
+        let folder = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)
+        state.setStackName(StackName(id: "o/r#1", name: "One", madeFrom: ["x"], namedAt: t0), inLiveFolder: folder.id)
+        state.setStackName(StackName(id: "o/r#2", name: "Two", madeFrom: ["y"], namedAt: t0), inLiveFolder: folder.id)
+        state.setStackName(StackName(id: "o/r#1", name: "Uno", madeFrom: ["x", "z"], namedAt: t0 + 1), inLiveFolder: folder.id)
+        #expect(state.liveFolder(folder.id)?.stackNames.map(\.name) == ["Two", "Uno"])
+        state.pruneStackNames(inLiveFolder: folder.id) { $0.id != "o/r#2" }
+        #expect(state.liveFolder(folder.id)?.stackNames.map(\.id) == ["o/r#1"])
+    }
+
+    @Test func aFolderFromBeforeStackNamesOrWithNamesThisBuildCantReadKeepsTheFolder() throws {
+        var state = BrowserState()
+        let folder = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)
+        state.setStackName(StackName(id: "o/r#1", name: "One", madeFrom: ["x"], namedAt: t0), inLiveFolder: folder.id)
+        let data = try JSONEncoder().encode(state)
+        #expect(try JSONDecoder().decode(BrowserState.self, from: data).liveFolders.first?.stackNames.map(\.name) == ["One"])
+        var json = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var folders = try #require(json["liveFolders"] as? [[String: Any]])
+        folders[0]["stackNames"] = nil
+        json["liveFolders"] = folders
+        #expect(try JSONDecoder().decode(BrowserState.self, from: JSONSerialization.data(withJSONObject: json))
+            .liveFolders.first?.stackNames == [])
+        folders[0]["stackNames"] = [["id": 7]]
+        json["liveFolders"] = folders
+        let odd = try JSONDecoder().decode(BrowserState.self, from: JSONSerialization.data(withJSONObject: json))
+        #expect(odd.liveFolders.map(\.id) == [folder.id])
+        #expect(odd.liveFolders.first?.stackNames == [])
+    }
+
     @Test func liveFoldersAndSettingsSurviveARelaunchAndOneThatCantBeReadCostsOnlyItself() throws {
         var state = BrowserState()
         let folder = state.addLiveFolder(name: "PRs", source: .gitHub(.default), inSpace: Space.defaultID)

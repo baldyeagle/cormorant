@@ -29,6 +29,7 @@ struct LiveFoldersSettings: View {
             }
             Section {
                 GitHubSwitchRow(store: store, level: level)
+                StackNamesRow(store: store, level: level)
                 AccountRow(store: store)
                 if let folder = store.state.gitHubLiveFolder {
                     GitHubFolderRows(store: store, folder: folder)
@@ -117,21 +118,8 @@ private struct GitHubSwitchRow: View {
                 Text("A folder of your open pull requests")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                if isSetHere {
-                    HStack(spacing: 5) {
-                        Text(LiveFolderWording.setHere(level, device: "Mac", name: levelName))
-                        Button("Reset") { store.set(key, to: nil, at: level) }
-                            .buttonStyle(.plain)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(Color.brandCyan)
-                            .help("Go back to what \(belowName) says")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                } else if !canSet {
-                    Text("Set everywhere or on this Mac.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                LevelNote(store: store, level: level, isSetHere: isSetHere, canSet: canSet) {
+                    store.set(key, to: nil, at: level)
                 }
             }
             Spacer()
@@ -142,6 +130,79 @@ private struct GitHubSwitchRow: View {
         }
         .opacity(canSet ? 1 : 0.45)
         .modifier(SetHereEdge(isSetHere: isSetHere))
+    }
+}
+
+/// What a stack's header says: Apple Intelligence's name, the rules' from its titles, or its number.
+private struct StackNamesRow: View {
+    let store: BrowserStore
+    let level: SettingLevel
+    @Environment(LiveFolders.self) private var liveFolders
+
+    var body: some View {
+        let key = Settings.stackNames
+        let layers = store.state.settingLayers(at: level, device: store.settings.deviceSettings)
+        let canSet = key.canBeSet(at: level)
+        let isSetHere = layers.isSet(key, at: level)
+        let current = layers.resolve(key).value
+        let availability = liveFolders.stackNamingAvailability
+        HStack(spacing: 11) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Stack names")
+                Text(LiveFolderWording.stackNamingExplanation(current, device: "Mac", availability: availability))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                LevelNote(store: store, level: level, isSetHere: isSetHere, canSet: canSet) {
+                    store.set(key, to: nil, at: level)
+                }
+            }
+            Spacer()
+            Picker("Stack names", selection: Binding(get: { current }, set: { naming in
+                // The one that already applies isn't set again: that would pin it at this level.
+                if naming != current { store.set(key, to: naming, at: level) }
+            })) {
+                ForEach(LiveFolderWording.stackNamingChoices(canName: liveFolders.canNameStacks, current: current),
+                        id: \.self) { naming in
+                    Text(LiveFolderWording.stackNamingTitle(naming)).tag(naming)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .disabled(!canSet)
+        }
+        .opacity(canSet ? 1 : 0.45)
+        .modifier(SetHereEdge(isSetHere: isSetHere))
+    }
+}
+
+/// Under a setting's title: "Set on this Mac." and Reset when it's set at the level shown, or where it
+/// can be set when it can't be here.
+private struct LevelNote: View {
+    let store: BrowserStore
+    let level: SettingLevel
+    let isSetHere: Bool
+    let canSet: Bool
+    let reset: () -> Void
+
+    var body: some View {
+        if isSetHere {
+            HStack(spacing: 5) {
+                Text(LiveFolderWording.setHere(level, device: "Mac", name: levelName))
+                Button("Reset", action: reset)
+                    .buttonStyle(.plain)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(Color.brandCyan)
+                    .help("Go back to what \(belowName) says")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        } else if !canSet {
+            Text("Set everywhere or on this Mac.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private var levelName: String? {

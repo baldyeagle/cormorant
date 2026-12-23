@@ -29,7 +29,7 @@ let package = Package(
         // features, so code moves between an app and here unchanged.
         .target(
             name: "CormorantBrowser",
-            dependencies: ["CormorantCore", "CormorantBlocking", "CormorantSync", "CormorantLiveFolders"],
+            dependencies: ["CormorantCore", "CormorantBlocking", "CormorantSync", "CormorantLiveFolders", "CormorantAI"],
             swiftSettings: [
                 .defaultIsolation(MainActor.self),
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),

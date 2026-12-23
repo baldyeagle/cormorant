@@ -6,6 +6,7 @@ import CormorantLiveFolders
 import Foundation
 import SwiftUI
 import Synchronization
+import UniformTypeIdentifiers
 
 /// Debug builds only, launched with `-liveFoldersDemo`: live folders against a pretend GitHub (the
 /// approved mockup's pull requests), with tabs kept in a file of their own in the temporary folder
@@ -16,6 +17,10 @@ import Synchronization
 /// - `-liveFoldersDemoOld`: the last good refresh was three hours ago, and GitHub is now out of requests.
 /// - `-liveFoldersDemoShowSignIn`: puts the sign-in window up at launch (for a picture of it, where the
 ///   app can't be clicked).
+/// - `-liveFoldersDemoShowSettings`: puts Settings' Live Folders page up at launch, in a window of its
+///   own (for a picture of it, where the app can't be clicked).
+/// - `-liveFoldersDemoPrintPictures`: a few seconds after launch, prints a PNG of each of its windows
+///   to standard output, base64 between `PICTURE <title>` and `END PICTURE` lines (no Screen Recording).
 /// - `-liveFoldersDemoTabs`: opens tabs on three real pull requests the folder doesn't hold, whose
 ///   favicons show the checks dot (running, failed, passed), and refreshes the folder for them.
 enum MacLiveFolderDemo {
@@ -30,6 +35,7 @@ enum MacLiveFolderDemo {
 
     private static let clock = DemoClock()
     private static var signInWindow: NSWindow?
+    private static var settingsWindow: NSWindow?
     private static let transport = DemoTransport(holdsSignIn: has("-liveFoldersDemoSlowSignIn"))
 
     static func liveFolders(store: BrowserStore) -> LiveFolders? {
@@ -38,7 +44,8 @@ enum MacLiveFolderDemo {
         if has("-liveFoldersDemoOld") { clock.offset.withLock { $0 = -(3 * 3600 + 5 * 60) } }
         let token = has("-liveFoldersDemoSignedOut") ? nil : GitHubToken(accessToken: "ghu_demo")
         return LiveFolders(store: store, tokens: MemoryGitHubTokenStore(token), transport: transport, cacheURL: nil,
-                           policy: .mac, now: { [clock] in .now.addingTimeInterval(clock.offset.withLock { $0 }) })
+                           policy: .mac, stackNamer: LiveFolders.onDeviceStackNamer,
+                           now: { [clock] in .now.addingTimeInterval(clock.offset.withLock { $0 }) })
     }
 
     static func didLaunch(store: BrowserStore, liveFolders: LiveFolders) async {
@@ -64,6 +71,27 @@ enum MacLiveFolderDemo {
             window.center()
             window.orderFront(nil)
             signInWindow = window
+        }
+        if has("-liveFoldersDemoShowSettings") {
+            let window = NSWindow(contentViewController: NSHostingController(
+                rootView: LiveFoldersSettings(store: store).environment(liveFolders).frame(width: 520, height: 560)))
+            window.title = "Live Folders"
+            window.isReleasedWhenClosed = false
+            window.center()
+            window.orderFront(nil)
+            settingsWindow = window
+        }
+        if has("-liveFoldersDemoPrintPictures") {
+            Task {
+                try? await Task.sleep(for: .seconds(6))
+                for window in NSApp.windows where window.isVisible && window.frame.height > 100 {
+                    guard let picture = try? await DevBridgeCapture.anyWindow(window, scale: 2).image,
+                          let png = DevBridgeCapture.encode(picture, as: .png) else { continue }
+                    let title = window.title.isEmpty ? "window-\(window.windowNumber)" : window.title
+                    print("PICTURE \(title)\n\(png.base64EncodedString())\nEND PICTURE")
+                }
+                fflush(stdout)
+            }
         }
         guard has("-liveFoldersDemoOld"), !has("-liveFoldersDemoSignedOut"), let folder = store.state.gitHubLiveFolder else { return }
         while liveFolders.status(folder.id).lastSuccessAt == nil {

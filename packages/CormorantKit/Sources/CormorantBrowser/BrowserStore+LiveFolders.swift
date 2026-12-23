@@ -71,6 +71,15 @@ extension BrowserStore {
         }
     }
 
+    func setStackName(_ name: StackName, inLiveFolder id: UUID) {
+        changeState { $0.setStackName(name, inLiveFolder: id) }
+    }
+
+    func pruneStackNames(inLiveFolder id: UUID, keep: (StackName) -> Bool) {
+        guard let folder = state.liveFolder(id), !folder.stackNames.allSatisfy(keep) else { return }
+        changeState { $0.pruneStackNames(inLiveFolder: id, keep: keep) }
+    }
+
     func pruneHidden(inLiveFolder id: UUID, stillHidden: (HiddenPullRequest) -> Bool) {
         guard let folder = state.liveFolder(id), !folder.hidden.allSatisfy(stillHidden) else { return }
         changeState { $0.pruneHidden(inLiveFolder: id, stillHidden: stillHidden) }

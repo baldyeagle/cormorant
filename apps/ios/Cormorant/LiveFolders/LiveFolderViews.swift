@@ -304,17 +304,17 @@ struct LiveFolderPanel: View {
                 if status.lastSuccessAt == nil && status.problem == nil { loading }
             } else {
                 ViewThatFits(in: .vertical) {
-                    list(rows)
-                    ScrollView { list(rows) }
+                    list
+                    ScrollView { list }
                         .scrollBounceBehavior(.basedOnSize)
                 }
             }
         }
     }
 
-    private func list(_ rows: [GitHubPullRequest]) -> some View {
+    private var list: some View {
         VStack(spacing: 0) {
-            ForEach(Array(LiveFolderItem.items(rows).enumerated()), id: \.element.id) { index, item in
+            ForEach(Array(liveFolders.items(folder).enumerated()), id: \.element.id) { index, item in
                 if index > 0 { Divider().padding(.leading, 49) }
                 switch item {
                 case .pullRequest(let pullRequest):

@@ -1,3 +1,5 @@
+import CormorantAI
+import CormorantCore
 import CormorantLiveFolders
 import Foundation
 
@@ -20,8 +22,14 @@ public nonisolated enum LiveFolderItem: Hashable, Identifiable, Sendable {
     }
 
     /// The folder's rows (most recently updated first) as it lists them: a stack with two or more of
-    /// them is one group, in the place of its most recently updated one.
-    public static func items(_ rows: [GitHubPullRequest]) -> [LiveFolderItem] {
+    /// them is one group, in the place of its most recently updated one, called as `naming` says (by
+    /// its name in `names`, the folder's `stackNames`, for Apple Intelligence). `canRename(nameID,
+    /// fingerprints)`: this device will name the stack as it is now, so a name it has outgrown
+    /// (`StackName.isOutdated`) stands until then; otherwise such a name gives way to the rules', which
+    /// nothing here would bring up to date.
+    public static func items(_ rows: [GitHubPullRequest], names: [StackName], naming: StackNaming,
+                             canRename: (_ nameID: String, _ fingerprints: [String]) -> Bool = { _, _ in false })
+        -> [LiveFolderItem] {
         var groups: [LiveFolderStack.Key: [GitHubPullRequest]] = [:]
         for row in rows {
             if let key = LiveFolderStack.Key(row) { groups[key, default: []].append(row) }
@@ -33,7 +41,11 @@ public nonisolated enum LiveFolderItem: Hashable, Identifiable, Sendable {
                 items.append(.pullRequest(row))
                 continue
             }
-            if placed.insert(key).inserted { items.append(.stack(LiveFolderStack(key: key, rows: members))) }
+            if placed.insert(key).inserted {
+                let named = names.first { $0.id == StackName.id(repository: key.repository, number: key.number) }
+                items.append(.stack(LiveFolderStack(key: key, rows: members, named: named, naming: naming,
+                                                    canRename: canRename)))
+            }
         }
         return items
     }
@@ -72,8 +84,12 @@ public nonisolated struct LiveFolderStack: Hashable, Identifiable, Sendable {
     /// The branch it's built on ("main").
     public let base: String?
     public let size: Int
-    /// The scope its titles share ("flight-dynamics-model"), else its branches' ("fdm"), else "Stack #659".
+    /// What it's called, as the Stack Names setting says (`StackNaming`): the name a device's model made
+    /// for it (`StackName`), else `ruleName`; `ruleName`; or "Stack #659".
     public let name: String
+    /// The name the rules give it: the scope its titles share ("flight-dynamics-model"), else its
+    /// branches' ("fdm"), else "Stack #659".
+    public let ruleName: String
     public let entries: [Entry]
     /// The folder's pull requests in it, as `entries` orders them.
     public let pullRequests: [GitHubPullRequest]
@@ -120,7 +136,22 @@ public nonisolated struct LiveFolderStack: Hashable, Identifiable, Sendable {
 
     private let members: [GitHubStackMember]
 
-    init(key: Key, rows: [GitHubPullRequest]) {
+    /// The ID of its `StackName`.
+    public var nameID: String { StackName.id(repository: repository, number: number) }
+
+    /// Its pull requests in the folder, as a name sees them (`StackName.fingerprint(number:title:)`).
+    public var fingerprints: [String] { pullRequests.map { StackName.fingerprint(number: $0.number, title: $0.title) } }
+
+    /// What a model names it from: its pull requests in the folder, top first, with their branches.
+    public var namingRequest: StackNamingRequest {
+        StackNamingRequest(repository: repository, pullRequests: entries.compactMap { entry in
+            guard case .pullRequest(let pullRequest, _, let branch) = entry else { return nil }
+            return .init(title: pullRequest.title, branch: branch)
+        }, base: base)
+    }
+
+    init(key: Key, rows: [GitHubPullRequest], named: StackName? = nil, naming style: StackNaming = .titles,
+         canRename: (_ nameID: String, _ fingerprints: [String]) -> Bool = { _, _ in false }) {
         repository = key.repository
         number = key.number
         // The freshest word on the stack: an open row's (a merged one keeps what it had while open).
@@ -146,37 +177,72 @@ public nonisolated struct LiveFolderStack: Hashable, Identifiable, Sendable {
         }
         placed.sort { ($0.position, $0.number) > ($1.position, $1.number) }
         let shown = placed.compactMap(\.row)
-        let naming = Self.naming(titles: shown.map(\.title), branches: placed.filter { $0.row != nil }.map(\.branch), number: key.number)
-        name = naming.name
+        let naming = Self.naming(titles: shown.map(\.title), branches: placed.filter { $0.row != nil }.map(\.branch),
+                                 authors: shown.compactMap(\.author), number: key.number)
+        ruleName = naming.name
+        let fingerprints = shown.map { StackName.fingerprint(number: $0.number, title: $0.title) }
+        let current = named.flatMap { named in
+            !named.isOutdated(by: fingerprints) || canRename(named.id, fingerprints) ? named : nil
+        }
+        name = switch style {
+        case .appleIntelligence: current?.name ?? naming.name
+        case .titles: naming.name
+        case .number: "Stack #\(key.number)"
+        }
         pullRequests = shown
+        // A title loses its prefix only under a header that says it.
+        let trims = naming.trims && name == naming.name
         entries = placed.map { place in
             guard let row = place.row else { return .missing(number: place.number) }
-            return .pullRequest(row, title: naming.trims ? Self.trimmed(row.title) : row.title, branch: place.branch)
+            return .pullRequest(row, title: trims ? Self.trimmed(row.title, naming: naming.name) : row.title, branch: place.branch)
         }
     }
 
-    /// The group's name, and whether its members' titles lose their shared prefix.
-    static func naming(titles: [String], branches: [String?], number: Int) -> (name: String, trims: Bool) {
-        let keys = titles.map { prefix(of: $0)?.key }
-        if let first = keys.first, let key = first, keys.allSatisfy({ $0 == key }) { return (key, true) }
-        let roots = branches.map { $0?.split(separator: "/", maxSplits: 1).first.map(String.init) }
-        if branches.allSatisfy({ $0?.contains("/") == true }), let first = roots.first, let root = first,
-           roots.allSatisfy({ $0 == root }) {
-            return (root, false)
+    /// The group's name, and whether its members' titles lose the prefix that names it. Titles name it when
+    /// they all have the same prefix ("Live folders: a", "Live folders: b"), or at least half of them have
+    /// the same commit scope and none has another prefix ("feat(ui): a", "fix: b" → "ui"; a colon in a
+    /// sentence isn't a scope, so it never names a stack on its own); else branches do when, past the
+    /// prefixes that name nothing ("t3/", "feature/", the author's login), they all start with the same
+    /// folder ("t3/fdm/a", "fdm/b" → "fdm"); else its number does.
+    static func naming(titles: [String], branches: [String?], authors: [String] = [], number: Int) -> (name: String, trims: Bool) {
+        let prefixes = titles.map { prefix(of: $0) }
+        if let first = prefixes.first, let key = first?.key, prefixes.allSatisfy({ $0?.key == key }) { return (key, true) }
+        let named = prefixes.compactMap { $0 }
+        if let key = named.first?.key, named.count * 2 >= titles.count,
+           named.allSatisfy({ $0.key == key && $0.isScope }) {
+            return (key, true)
         }
+        let ignored = branchPrefixesNamingNothing.union(authors.map { $0.lowercased() })
+        let roots = branches.map { branch -> String? in
+            guard let branch else { return nil }
+            let folders = branch.split(separator: "/", omittingEmptySubsequences: false).dropLast()
+            return folders.first { !ignored.contains($0.lowercased()) }.map(String.init)
+        }
+        if let first = roots.first, let root = first, !root.isEmpty, roots.allSatisfy({ $0 == root }) { return (root, false) }
         return ("Stack #\(number)", false)
     }
 
-    /// A title less its prefix ("feat(flight-dynamics-model): aero pipeline" → "aero pipeline").
-    static func trimmed(_ title: String) -> String { prefix(of: title)?.rest ?? title }
+    /// A title less its prefix when that's what names the group ("feat(flight-dynamics-model): aero pipeline"
+    /// → "aero pipeline"); a title with another prefix, or none, stays whole.
+    static func trimmed(_ title: String, naming name: String) -> String {
+        guard let prefix = prefix(of: title), prefix.key == name else { return title }
+        return prefix.rest
+    }
+
+    /// Branch folders that say who or what made a branch, or what kind it is, not what it's about:
+    /// coding agents' and bots' ("t3/", "claude/", "dependabot/") and git-flow's ("feature/", "fix/").
+    private static let branchPrefixesNamingNothing: Set<String> = types.union([
+        "t3", "claude", "codex", "cursor", "copilot", "devin", "jules", "aider", "agent", "bot",
+        "dependabot", "renovate", "feature", "features", "bugfix", "hotfix", "release", "user", "users",
+    ])
 
     /// Commit-message types, which name nothing on their own ("feat:"), only with a scope ("feat(ui):").
     private static let types: Set<String> = ["feat", "fix", "refactor", "chore", "docs", "test", "tests", "perf",
                                              "build", "ci", "style", "revert", "wip"]
 
-    /// What a title's prefix names, and the rest: "feat(scope): rest" names its scope, "Live folders: rest"
-    /// its prefix; a bare type ("fix: rest") or no prefix names nothing.
-    static func prefix(of title: String) -> (key: String, rest: String)? {
+    /// What a title's prefix names, and the rest, and whether it's a commit scope: "feat(scope): rest"
+    /// names its scope, "Live folders: rest" its prefix; a bare type ("fix: rest") or no prefix names nothing.
+    static func prefix(of title: String) -> (key: String, rest: String, isScope: Bool)? {
         guard let colon = title.range(of: ": ") else { return nil }
         let head = title[..<colon.lowerBound].trimmingCharacters(in: .whitespaces)
         let rest = title[colon.upperBound...].trimmingCharacters(in: .whitespaces)
@@ -186,10 +252,10 @@ public nonisolated struct LiveFolderStack: Hashable, Identifiable, Sendable {
             let close = head.lastIndex(of: ")")!
             let scope = head[head.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
             guard types.contains(type), !scope.isEmpty, !scope.contains("(") else { return nil }
-            return (scope, rest)
+            return (scope, rest, true)
         }
         if types.contains(head.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "!"))) { return nil }
-        return (head, rest)
+        return (head, rest, false)
     }
 }
 

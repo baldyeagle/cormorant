@@ -367,7 +367,7 @@ struct CommandBar: View {
                     liveFolders.status(folder.id), isRefreshing: liveFolders.refreshing.contains(folder.id)) {
                     rows.append(.liveFolderNote(folder, note, signIn: false))
                 }
-                for item in LiveFolderItem.items(pullRequests) {
+                for item in liveFolders.isSignedIn ? liveFolders.items(folder) : [] {
                     switch item {
                     case .pullRequest(let pullRequest):
                         rows.append(.pullRequest(pullRequest, folder, inFolder: true))

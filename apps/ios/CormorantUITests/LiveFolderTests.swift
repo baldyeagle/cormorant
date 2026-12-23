@@ -2,8 +2,9 @@ import CormorantTestSupport
 import XCTest
 
 /// Live folders end to end, against the pretend GitHub (`-liveFoldersDemo`): the Pull Requests tile
-/// in the switcher's pin row opens its panel of pull requests, and its ⋯ menu's Live Folder Settings
-/// opens Settings › Live Folders. What the rows and Settings say is CormorantKit's
+/// in the switcher's pin row opens its panel of pull requests, its ⋯ menu's Live Folder Settings
+/// opens Settings › Live Folders, and Stack Names there is chosen on a page of its own. What the rows
+/// and Settings say is CormorantKit's
 /// LiveFolderWordingTests; refreshing, hiding and signing in are its LiveFolderServiceTests.
 @MainActor
 final class LiveFolderTests: UITestCase {
@@ -14,7 +15,7 @@ final class LiveFolderTests: UITestCase {
         <h1>Start</h1>
         """
 
-    func testTileOpensPanelThenSettings() throws {
+    func testTileOpensPanelThenSettingsThenStackNames() throws {
         let server = try FixtureServer(html: Self.page)
         let app = XCUIApplication()
         app.launchArguments = ["-uiTesting", "-liveFoldersDemo", "-uiTestingOpen", server.url.appending(path: "start").absoluteString]
@@ -50,6 +51,19 @@ final class LiveFolderTests: UITestCase {
         let level = app.buttons["SettingLevelPicker"].firstMatch
         XCTAssertTrue(level.appears(within: Ceiling.ui), "no level pill in the nav bar")
         XCTAssertEqual(level.value as? String, "Everywhere")
+
+        // Stack Names: its page, a choice checked, and Reset once it's set at this level.
+        let stackNames = app.buttons["StackNamesLink"].firstMatch
+        XCTAssertTrue(stackNames.appears(within: Ceiling.ui), "no Stack Names row")
+        stackNames.tapWhenSettled()
+        XCTAssertTrue(app.navigationBars["Stack Names"].appears(within: Ceiling.ui), "Stack Names didn't open")
+        let titles = app.buttons["StackNaming-titles"].firstMatch
+        XCTAssertTrue(titles.appears(within: Ceiling.ui), "no From Titles choice")
+        XCTAssertFalse(titles.isSelected)
+        XCTAssertFalse(app.buttons["ResetSetting"].exists, "nothing's set here yet")
+        titles.tapWhenSettled()
+        XCTAssertTrue(waitUntil(Ceiling.ui) { titles.isSelected }, "From Titles isn't checked")
+        XCTAssertTrue(app.buttons["ResetSetting"].firstMatch.appears(within: Ceiling.ui), "no Reset once it's set here")
         withExtendedLifetime(server) {}
     }
 

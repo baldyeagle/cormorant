@@ -19,16 +19,19 @@ enum SyncMerge {
             merged.fields[key] = local.fields[key]
         }
         // A live folder's hides merge hide by hide: one device hiding a pull request while the other
-        // lets an old hide go keeps both changes.
-        if id.kind == .liveFolder, local.fields[hiddenField] != base.fields[hiddenField] {
-            merged.fields[hiddenField] = .array(byID(base: elements(base.fields[hiddenField]),
-                                                    local: elements(local.fields[hiddenField]),
-                                                    remote: elements(remote.fields[hiddenField])))
+        // lets an old hide go keeps both changes. Its stack names likewise, name by name: two devices
+        // naming two stacks at once keep both.
+        if id.kind == .liveFolder {
+            for field in [hiddenField, stackNamesField] where local.fields[field] != base.fields[field] {
+                merged.fields[field] = .array(byID(base: elements(base.fields[field]), local: elements(local.fields[field]),
+                                                   remote: elements(remote.fields[field])))
+            }
         }
         return merged
     }
 
     static let hiddenField = "hidden"
+    static let stackNamesField = "stackNames"
 
     private static func elements(_ value: JSONValue?) -> [JSONValue] {
         if case .array(let items) = value { items } else { [] }

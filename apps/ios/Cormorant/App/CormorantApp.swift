@@ -214,7 +214,8 @@ struct CormorantApp: App {
             return LiveFolders(store: store, tokens: MemoryGitHubTokenStore(), cacheURL: nil, policy: .iPhone)
         }
         #endif
-        return LiveFolders(store: store, policy: .iPhone)
+        // Stacks named by Apple's on-device model where it's there (`StackNamer`).
+        return LiveFolders(store: store, policy: .iPhone, stackNamer: LiveFolders.onDeviceStackNamer)
     }
 
     #if DEBUG

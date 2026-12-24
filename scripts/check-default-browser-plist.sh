@@ -5,6 +5,8 @@
 #   - none of the forbidden usage-description keys appear in any Info.plist or entitlements file
 #   - UIWebView is not referenced anywhere in app source
 #   - the app's entitlements file grants com.apple.developer.web-browser (granted by Apple 2026-10-28)
+#   - with a built app: the usage descriptions WebKit and system sheets need are present, since without
+#     one iOS kills the app when it's used (WebKit's own "Save to Photos" image menu needs the add-only key)
 # Usage: scripts/check-default-browser-plist.sh [path/to/built/Cormorant.app]
 # With no argument it checks the source plists under apps/ios.
 set -euo pipefail
@@ -42,6 +44,18 @@ for p in "${PLISTS[@]}"; do
     if grep -q "$k" "$p"; then echo "FAIL: forbidden key $k in $p"; fail=1; fi
   done
 done
+
+# Set as INFOPLIST_KEY_* build settings in the pbxproj, so only a built app's Info.plist has them.
+REQUIRED=(
+  NSCameraUsageDescription
+  NSMicrophoneUsageDescription
+  NSPhotoLibraryAddUsageDescription
+)
+if [[ $# -ge 1 ]]; then
+  for k in "${REQUIRED[@]}"; do
+    plutil -extract "$k" raw "$APP_PLIST" >/dev/null 2>&1 || { echo "FAIL: required key $k missing from $APP_PLIST"; fail=1; }
+  done
+fi
 
 ENTITLEMENTS=apps/ios/Cormorant/Cormorant.entitlements
 # JSON keeps the type: a <string>true</string> would print as "true", not true.
